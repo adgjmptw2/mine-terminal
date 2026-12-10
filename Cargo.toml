@@ -1,0 +1,68 @@
+[package]
+name = "nook"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A small personal Windows terminal: tabs, splits, PowerShell over ConPTY, per-account profiles."
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mine"
+path = "src/main.rs"
+
+[dependencies]
+tao = "0.38"
+wry = { version = "0.58", default-features = false }
+# The WebView2 types wry hands back (PostWebMessageAsString). Same versions wry already pulls in.
+webview2-com = "0.39"
+windows-core = "0.62"
+# IStream for WebView2's CapturePreview (smoke screenshots) and the folder picker. Already built for webview2-com.
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_System_Com",
+    # IFileOpenDialog (folder picker for workspaces)
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+toml = "1"
+# Saving [theme] without touching the user's comments (already in Cargo.lock through toml).
+toml_edit = "0.25"
+
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-manifest = "1.5"
+
+[features]
+# Right-click "Inspect" in the webview. Off in normal builds.
+devtools = ["wry/devtools"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

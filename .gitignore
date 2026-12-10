@@ -1,0 +1,9 @@
+/target
+/data
+/vendor-src/node_modules
+/vendor-src/package-lock.json
+/plan/neon-run.log
+/app
+/plan/*.log
+/vendor-bin
+/vendor-src/aynx-color/out.mjs

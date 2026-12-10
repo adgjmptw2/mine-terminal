@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>mine</title>
+<link rel="stylesheet" href="vendor/xterm.css">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body class="focused">
+<div id="backdrop" hidden><div id="wallpaper" hidden><div class="wp-img"></div><div class="wp-dim"></div></div></div>
+<header id="titlebar">
+  <div class="edge n" data-edge="n"></div>
+  <div class="edge nw" data-edge="nw"></div>
+  <div class="edge ne" data-edge="ne"></div>
+  <button id="home-tab" class="home-tab" tabindex="-1" title="홈" aria-label="홈"></button>
+  <span class="tab-sep" hidden></span>
+  <div id="tabs"></div>
+  <button id="tabs-more" class="tabs-more" hidden tabindex="-1" aria-label="안 보이는 탭"></button>
+  <button id="new-tab" class="ib round" tabindex="-1" aria-label="새 탭"><svg width="14" height="14" viewBox="0 0 14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M7 2v10M2 7h10"></path></svg></button>
+  <div id="drag"></div>
+  <button id="pipe-btn" class="ib round" tabindex="-1" title="파이프라인" aria-label="파이프라인"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="3.5" cy="4" r="1.8"></circle><circle cx="12.5" cy="4" r="1.8"></circle><circle cx="8" cy="12.5" r="1.8"></circle><path d="M5.3 4h5.4M4.5 5.6l2.6 5.2M11.5 5.6l-2.6 5.2"></path></svg></button>
+  <button id="chat-btn" class="ib round" tabindex="-1" title="채팅" aria-label="채팅"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z"></path></svg></button>
+  <div id="strip-usage" role="group" aria-label="사용량"></div>
+  <div id="caption">
+    <button id="btn-min" title="최소화" aria-label="최소화" tabindex="-1"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10" stroke="currentColor"></path></svg></button>
+    <button id="btn-max" title="최대화" aria-label="최대화" tabindex="-1"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x=".5" y=".5" width="9" height="9" stroke="currentColor" fill="none"></rect></svg></button>
+    <button id="btn-close" title="닫기" aria-label="닫기" tabindex="-1"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor"></path></svg></button>
+  </div>
+</header>
+<main id="main">
+  <nav id="side" aria-label="작업 공간"></nav>
+  <div id="stage">
+    <div id="panes">
+      <div id="empty" hidden></div>
+    </div>
+  </div>
+  <aside id="chat" hidden aria-label="채팅"></aside>
+  <aside id="pipeline" hidden aria-label="파이프라인" tabindex="-1"></aside>
+</main>
+<footer id="status">
+  <button id="acct-btn" tabindex="-1" title="계정"></button>
+  <span id="usage"></span>
+  <span class="fill"></span>
+  <span id="key-warn" hidden>⚠ API 키</span>
+  <span id="conpty"></span>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

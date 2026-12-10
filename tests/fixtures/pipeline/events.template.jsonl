@@ -1,0 +1,6 @@
+{"t": "2026-12-10 09:00:00", "task_id": "a", "repo": "d:/nook", "actor": "jev", "kind": "start", "title": "시험 작업: 상단 줄", "summary": {"source": "jev", "answers": {"need_plan": true, "plan_depth": "high", "code_depth": "high", "review": "astra"}}}
+{"t": "2026-12-10 09:01:00", "task_id": "b", "repo": "d:/bid-helper", "actor": "jev", "kind": "start", "title": "다른 저장소 작업"}
+{"t": "2026-12-10 09:05:00", "task_id": "a", "repo": "d:/nook", "actor": "neon", "kind": "plan", "brief": "{DIR}\\brief.md", "answer": "{DIR}\\answer.md", "status": "ok", "tokens": 198145, "sec": 146}
+{"t": "2026-12-10 09:30:00", "repo": "d:/nook", "actor": "astra", "kind": "review", "brief": "{DIR}\\brief.md", "answer": "{DIR}\\answer.md", "status": "ok", "sec": 185}
+{"t": "2026-12-10 09:31:00", "task_id": "a", "repo": "d:/nook", "actor": "jev", "kind": "next", "summary": {"decision": "done", "why": "테스트 통과, 남은 지적 없음", "round": 1, "tests": "pass", "confirmed": 0}}
+{"t": "2026-12-10 09:40:00", "repo": "d:/old", "actor": "carbon", "kind": "review", "status": "error", "summary": {"error": "quota"}}
