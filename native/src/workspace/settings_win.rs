@@ -13,6 +13,11 @@ use serde_json::Value;
 const SECTIONS: [(&str, &str); 7] =
     [("general", "일반"), ("look", "모양"), ("terminal", "터미널"), ("keys", "단축키"), ("accounts", "계정"), ("workspaces", "작업 공간"), ("orchestration", "오케스트레이션")];
 
+/// The pages this build has (the company build has no 오케스트레이션: the dev pipeline is not in it).
+fn sections() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    SECTIONS.iter().filter(|s| !(crate::COMPANY && s.0 == "orchestration"))
+}
+
 /// The text fields: font, start folder (terminal), Astra's model (orchestration).
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
@@ -38,7 +43,7 @@ pub(super) struct SettingsWin {
 
 /// A page's id as the settings window knows it (a test run's NOOK_SMOKE_SECTION), or None for an unknown name.
 pub fn settings_section_id(name: &str) -> Option<&'static str> {
-    SECTIONS.iter().map(|s| s.0).find(|id| *id == name)
+    sections().map(|s| s.0).find(|id| *id == name)
 }
 
 impl Workspace {
@@ -270,7 +275,7 @@ impl Workspace {
             .py(px(16.))
             .bg(hex(c().surface_low))
             .child(div().px(px(12.)).pb(px(12.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("설정"))
-            .children(SECTIONS.iter().map(|&(id, label)| {
+            .children(sections().map(|&(id, label)| {
                 let on = id == section;
                 div()
                     .id(SharedString::from(format!("snav-{id}")))
@@ -307,14 +312,14 @@ impl Workspace {
                     .child("settings.toml 열기")
                     .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.run_command("settings-file", window, cx))),
             );
-        let title = SECTIONS.iter().find(|s| s.0 == section).map_or("", |s| s.1);
+        let title = sections().find(|s| s.0 == section).map_or("", |s| s.1);
         let body = match section {
             "look" => vec![self.settings_card(None, vec![self.theme_controls(cx)])],
             "terminal" => self.section_terminal(cx),
             "keys" => self.section_keys(cx),
             "accounts" => self.section_accounts(cx),
             "workspaces" => self.section_workspaces(cx),
-            "orchestration" => self.section_orchestration(cx),
+            "orchestration" if !crate::COMPANY => self.section_orchestration(cx),
             _ => self.section_general(cx),
         };
         let panel = div()
@@ -626,8 +631,7 @@ impl Workspace {
 
     fn section_keys(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let capture = self.settings_win.as_ref().and_then(|s| s.capture.clone());
-        let rows: Vec<AnyElement> = keymap::ACTIONS
-            .iter()
+        let rows: Vec<AnyElement> = keymap::actions()
             .map(|&(id, label)| {
                 // The keys that run it (one taken by another action first is not shown here; the notice says so).
                 let shown = self.keymap.working(id);

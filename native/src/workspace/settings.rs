@@ -28,6 +28,25 @@ pub(super) fn term_opts(t: &Terminal) -> TermOpts {
 }
 
 /// The font size in use: settings' font_size with Ctrl+= / Ctrl+- on top, 6 to 48 (mine).
+/// The company build's settings.toml when there is none (main sets it as nook::config's default text, which every
+/// read and save writes into a missing file): mine's default less the [orchestration] table (with the comment above
+/// it), the pipeline panel's key and the random picture in the wallpaper comment.
+pub fn company_default_file() -> String {
+    let full = nook::config::default_file();
+    let head = match full.find("\n[orchestration]") {
+        Some(at) => full[..at].rfind("\n\n").map_or(&full[..at], |blank| &full[..blank]),
+        None => full.as_str(),
+    };
+    let mut out: String = head
+        .lines()
+        .filter(|l| !l.starts_with("toggle-pipeline ="))
+        .map(|l| l.replace("고르거나 랜덤으로 받으면", "고르면"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push('\n');
+    out
+}
+
 fn font_size(t: &Terminal, delta: f32) -> f32 {
     (t.font_size + delta).clamp(6., 48.)
 }
@@ -285,5 +304,23 @@ impl Workspace {
         }
         self.blinking = keep;
         keep
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The company build's first settings.toml: none of the dev pipeline's parts, read without a warning, the same
+    /// settings as mine's default otherwise (the pipeline's key and table are their defaults when missing).
+    #[test]
+    fn company_default_file_has_no_pipeline() {
+        let text = super::company_default_file();
+        for gone in ["[orchestration]", "toggle-pipeline", "astra", "파이프라인", "랜덤"] {
+            assert!(!text.contains(gone), "{gone} in:\n{text}");
+        }
+        assert!(text.contains("[keys]\n") && text.contains("\nnew-tab = ") && text.ends_with("\"\n"), "{text}");
+        let company = nook::config::parse(&text, None);
+        assert!(company.warnings.is_empty(), "{:?}", company.warnings);
+        let full = nook::config::parse(&nook::config::default_file(), None);
+        assert_eq!(company.config, full.config);
     }
 }

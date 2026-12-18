@@ -686,7 +686,7 @@ impl Workspace {
 
     /// A random picture from the web (a test run copies NOOK_SMOKE_RANDOM_WALLPAPER instead), in the background.
     pub fn random_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.backdrop.fetching {
+        if crate::COMPANY || self.backdrop.fetching {
             return;
         }
         self.backdrop.fetching = true;

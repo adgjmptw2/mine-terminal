@@ -1,5 +1,8 @@
 // A window program: no console window of its own (every program it starts is started hidden by the lib).
 #![cfg_attr(not(test), windows_subsystem = "windows")]
+// The company build leaves smokes out (resets, shots, pipeline) whose test hooks then go unused; the default build
+// still reports any code nothing uses.
+#![cfg_attr(feature = "company", allow(dead_code, unused_imports))]
 
 //! mine-native (plan/native): gpui window + mine's ConPTY + alacritty_terminal. Phase 1: its own window chrome and
 //! data folder (mine's `data` next to the exe, or NOOK_HOME), one instance per data folder, the window's place kept
@@ -49,6 +52,10 @@ use gpui::{App, TitlebarOptions, Window, WindowOptions, prelude::*};
 use gpui_platform::application;
 use workspace::Workspace;
 
+/// The company build (`--features company`): reset credits, the pipeline panel and its settings, online wallpapers
+/// and OpenCode's usage are cut where they start; nothing reaches their code, so the release build leaves it out.
+pub const COMPANY: bool = cfg!(feature = "company");
+
 static STARTED: OnceLock<Instant> = OnceLock::new();
 static LOG: OnceLock<Option<String>> = OnceLock::new();
 
@@ -94,6 +101,10 @@ fn main() {
         Some(_) => "data-native",
     };
     nook::paths::set_default_dir_name(data);
+    // The company build's settings.toml, wherever one is written new (first start, deleted while running).
+    if COMPANY {
+        nook::config::set_default_text(workspace::company_default_file);
+    }
     // One mine-native per data folder: a second start brings the first to the front and ends.
     if let nook::instance::Start::Handed = nook::instance::claim() {
         return;

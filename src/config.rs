@@ -252,7 +252,7 @@ fn current_text(file: &Path) -> Result<(String, bool), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
             && std::fs::symlink_metadata(file).is_err_and(|m| m.kind() == std::io::ErrorKind::NotFound) =>
         {
-            Ok((default_file(), true))
+            Ok((default_text(), true))
         }
         Err(e) => Err(format!("settings.toml을 읽지 못해 저장하지 않았습니다: {e}")),
     }
@@ -629,8 +629,9 @@ pub fn load(file: &Path, previous: Option<&Config>) -> Loaded {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
                 Ok(mut f) => {
                     use std::io::Write;
-                    let _ = f.write_all(default_file().as_bytes());
-                    default_file()
+                    let text = default_text();
+                    let _ = f.write_all(text.as_bytes());
+                    text
                 }
                 Err(_) => match std::fs::read_to_string(file) {
                     Ok(t) => t,
@@ -743,6 +744,19 @@ fn validate(t: &mut Terminal, warnings: &mut Vec<String>) {
 }
 
 /// The file written on first run: every setting with its default, so it can be edited in place.
+/// What a missing settings.toml is written as (`load`, a save into no file): `default_file`, unless the program set its
+/// own at start (mine-native's company build: mine's default without the dev pipeline's parts).
+static DEFAULT_TEXT: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// Sets what a missing settings.toml is written as; once, before the first read (a later call changes nothing).
+pub fn set_default_text(f: fn() -> String) {
+    let _ = DEFAULT_TEXT.set(f);
+}
+
+fn default_text() -> String {
+    DEFAULT_TEXT.get().map_or_else(default_file, |f| f())
+}
+
 pub fn default_file() -> String {
     let t = Terminal::default();
     let mut s = String::from("# mine 설정 — 저장하면 바로 적용됩니다.\n\n[terminal]\n");

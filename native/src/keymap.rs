@@ -73,6 +73,11 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("home", "홈"),
 ];
 
+/// The actions this build has, in ACTIONS' order (the company build has no pipeline panel).
+pub fn actions() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    ACTIONS.iter().filter(|(id, _)| !(crate::COMPANY && *id == "toggle-pipeline"))
+}
+
 /// The action a [keys] name runs here (None: one this window does not have yet, e.g. the palette).
 pub fn action_of(name: &str) -> Option<Action> {
     let side = |s: &str| match s {
@@ -111,7 +116,7 @@ pub fn action_of(name: &str) -> Option<Action> {
         "theme" => Action::Theme,
         "palette" => Action::Palette(false),
         "toggle-chat" => Action::ToggleChat,
-        "toggle-pipeline" => Action::TogglePipeline,
+        "toggle-pipeline" if !crate::COMPANY => Action::TogglePipeline,
         "search" => Action::Palette(true),
         _ => {
             if let Some(n) = name.strip_prefix("tab-").and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=9).contains(n)) {

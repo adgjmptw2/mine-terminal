@@ -298,7 +298,9 @@ impl Workspace {
                 Some(n) => self.accounts.iter().any(|a| a.vendor == *v && a.name == *n).then(|| n.clone()),
                 None => sel,
             };
-            if let Some(t) = &target {
+            if !crate::COMPANY
+                && let Some(t) = &target
+            {
                 items.push(self.reset_row(*v, t));
             }
         }

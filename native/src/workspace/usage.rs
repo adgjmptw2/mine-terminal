@@ -105,7 +105,8 @@ fn start_usage_thread(tx: futures::channel::mpsc::UnboundedSender<Reading>, list
                 };
                 // (Minimized meanwhile: no request more.)
                 let mut opencode = false;
-                if let (Some(k), Some(arr), true) = (key.as_deref(), v.as_array_mut(), shown(&hwnd))
+                if !crate::COMPANY
+                    && let (Some(k), Some(arr), true) = (key.as_deref(), v.as_array_mut(), shown(&hwnd))
                     && let Some(e) = nook::usage::opencode_usage(k)
                 {
                     arr.push(e);
@@ -203,7 +204,7 @@ impl Workspace {
         let smoke = crate::smoke::name().is_some();
         let real = !smoke && !off;
         // (In a test run the key is not even looked for: it may sit in the user's OpenCode login file.)
-        let key = if real { nook::usage::opencode_key() } else { None };
+        let key = if real && !crate::COMPANY { nook::usage::opencode_key() } else { None };
         let opencode_key = key.is_some();
         if real {
             start_usage_thread(tx.clone(), Arc::clone(&list), Arc::clone(&hwnd), key);
@@ -345,7 +346,7 @@ impl Workspace {
     /// Asks, then uses one of Codex account `name`'s GPT resets (mine's useGptReset).
     pub(super) fn ask_use_reset(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         // The menu was drawn earlier: one running, or none left by now (a read came meanwhile), asks nothing.
-        if self.resetting.is_some() {
+        if crate::COMPANY || self.resetting.is_some() {
             return;
         }
         if self.reset_of(name).and_then(|r| r.get("count")).and_then(Value::as_f64) == Some(0.) {
@@ -372,7 +373,7 @@ impl Workspace {
     /// Uses one of `name`'s GPT resets in the background; the result comes back as a notice, the new count and
     /// numbers as a read (mine's use_reset). One at a time.
     pub(super) fn use_reset(&mut self, name: String, dir: std::path::PathBuf, cx: &mut Context<Self>) {
-        if self.resetting.is_some() {
+        if crate::COMPANY || self.resetting.is_some() {
             return;
         }
         self.reload_accounts(cx);
@@ -435,6 +436,9 @@ impl Workspace {
     /// tabs use, and once it shows its input, `/limit-reset` typed there. A question on screen (trusting the folder)
     /// is left to the user; if they type first, the tab ends or nothing is ready within a minute, nothing is typed.
     pub(super) fn claude_limit_reset(&mut self, account: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::COMPANY {
+            return;
+        }
         // That account's own tab (the menu's: a chip's account, not only the one picked for new tabs); one taken off
         // the list since: nothing (never another account's reset).
         self.reload_accounts(cx);

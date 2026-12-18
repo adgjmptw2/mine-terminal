@@ -31,6 +31,7 @@ mod wallpaper;
 
 pub use chat::Phase;
 pub use pipeline::test_events_ok;
+pub use settings::company_default_file;
 pub use settings_win::settings_section_id;
 
 use std::cell::{Cell, RefCell};

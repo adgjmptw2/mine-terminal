@@ -172,9 +172,10 @@ impl Workspace {
         let active_pos = self.active.and_then(|a| idx.iter().position(|&i| i == a));
         // What the tabs (and the ▾ button) share: the strip less 홈, its separator, +, the drag area and the buttons.
         // Children with a gap between each: 홈, the separator (with tabs), the tabs, +, the drag area, the chips and three
-        // buttons (the ▾ button counts its own gap in `more_w`).
-        let children = if n > 0 { 11. } else { 10. };
-        let fixed = 8. + 36. + if n > 0 { 9. } else { 0. } + 28. + titlebar::DRAG_MIN + 28. * 2. + 2. + 46. * 3. + titlebar::TAB_GAP * (children - 1.);
+        // buttons (the ▾ button counts its own gap in `more_w`); the pipeline and chat buttons (the company build: chat).
+        let round = if crate::COMPANY { 1. } else { 2. };
+        let children = if n > 0 { 9. } else { 8. } + round;
+        let fixed = 8. + 36. + if n > 0 { 9. } else { 0. } + 28. + titlebar::DRAG_MIN + 28. * round + 2. + 46. * 3. + titlebar::TAB_GAP * (children - 1.);
         let avail = f32::from(window.viewport_size().width) - fixed;
         let tabs_nat = naturals.iter().sum::<f32>() + titlebar::TAB_GAP * (n as f32 - 1.).max(0.);
         let small = |s: &str, size: f32| -> f32 {
@@ -404,7 +405,7 @@ impl Workspace {
                     })),
             )
             .child(div().flex_1().min_w(px(titlebar::DRAG_MIN)).h_full().window_control_area(WindowControlArea::Drag))
-            .child({
+            .children((!crate::COMPANY).then(|| {
                 let on = self.pipe_open();
                 div()
                     .id("pipe-btn")
@@ -420,7 +421,7 @@ impl Workspace {
                     .child(crate::assets::pipe_mark(15., if on { c().accent } else { c().fg2 }))
                     .tooltip(hint("파이프라인"))
                     .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.toggle_pipeline(None, window, cx)))
-            })
+            }))
             .child({
                 let on = self.chat_open();
                 div()

@@ -477,11 +477,14 @@ impl Workspace {
                 ws.flush_theme(window, cx);
                 ws.pick_wallpaper(window, cx);
             })))
-            .child(button("wp-random", if fetching { "받는 중…".into() } else { "랜덤".into() }, !fetching).tooltip(hint("konachan.net에서 그림 하나를 받아 씀")).when(!fetching, |d| {
-                d.on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
-                    ws.flush_theme(window, cx);
-                    ws.random_wallpaper(window, cx);
-                }))
+            // The company build fetches nothing from the web.
+            .children((!crate::COMPANY).then(|| {
+                button("wp-random", if fetching { "받는 중…".into() } else { "랜덤".into() }, !fetching).tooltip(hint("konachan.net에서 그림 하나를 받아 씀")).when(!fetching, |d| {
+                    d.on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
+                        ws.flush_theme(window, cx);
+                        ws.random_wallpaper(window, cx);
+                    }))
+                })
             }))
             .child(button("wp-desktop", "바탕화면".into(), true).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
                 ws.flush_theme(window, cx);
@@ -504,7 +507,7 @@ impl Workspace {
         }
         rows = rows.child(row("터미널 바탕", slider("terminal_opacity", cx)));
         rows = rows.child(row("배경 그림", picture));
-        if !source.is_empty() {
+        if !crate::COMPANY && !source.is_empty() {
             let shown = source.trim_start_matches("https://").to_string();
             rows = rows.child(row(
                 "",

@@ -2,7 +2,7 @@
 //! Korean words to search by, a fuzzy matcher that also takes Korean initial consonants ("ㅂㅎ" finds "분할"), and
 //! shortcut recording (a key press as "Ctrl+Shift+K", a clash with another action). No gpui here (unit tests).
 
-use crate::keymap::{self, ACTIONS};
+use crate::keymap::{self, ACTIONS, actions};
 use std::collections::BTreeMap;
 
 /// Extra words (English, other Korean) per action, so "split" or "탭 닫기" both find things.
@@ -64,8 +64,7 @@ pub struct Command {
 /// Every command in the order the key list shows them (the numbered tabs left out).
 pub fn command_list() -> Vec<Command> {
     let numbered = |id: &str| id.strip_prefix("tab-").is_some_and(|n| n.len() == 1 && ('1'..='8').contains(&n.chars().next().unwrap_or('0')));
-    ACTIONS
-        .iter()
+    actions()
         .filter(|(id, _)| !numbered(id))
         .map(|(id, label)| Command { id, label, words: words(id) })
         .chain(EXTRA.iter().map(|(id, label, words)| Command { id, label, words }))
@@ -203,7 +202,7 @@ pub fn combo_text(key: &str, ctrl: bool, shift: bool, alt: bool) -> Option<Strin
 /// and "alt+shift+=" are one).
 pub fn conflict(keys: &BTreeMap<String, nook::config::Keys>, action: &str, combo: &str) -> Option<String> {
     let want = keymap::parse(combo)?;
-    let known = |a: &str| ACTIONS.iter().any(|(id, _)| *id == a);
+    let known = |a: &str| actions().any(|(id, _)| *id == a);
     keys.iter().filter(|(a, _)| a.as_str() != action && known(a)).find_map(|(a, spec)| {
         let list: Vec<&String> = match spec {
             nook::config::Keys::One(s) => vec![s],

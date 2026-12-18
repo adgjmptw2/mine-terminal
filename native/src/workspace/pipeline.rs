@@ -287,11 +287,15 @@ impl Workspace {
     }
 
     pub fn pipe_open(&self) -> bool {
-        self.pipe.as_ref().is_some_and(|p| p.open)
+        !crate::COMPANY && self.pipe.as_ref().is_some_and(|p| p.open)
     }
 
     /// Opens or closes the panel (`show`: None toggles). Closed, nothing reads the log and no timer runs.
     pub fn toggle_pipeline(&mut self, show: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        // The company build has no panel (keys and the palette do not offer it either).
+        if crate::COMPANY {
+            return;
+        }
         let show = show.unwrap_or(!self.pipe_open());
         if show == self.pipe_open() {
             return;

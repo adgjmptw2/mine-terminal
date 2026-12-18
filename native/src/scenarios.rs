@@ -113,14 +113,22 @@ pub fn start(ws: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
                 "chips" => chips_smoke(cx, &ws, &e).await,
                 "switch" => switch_smoke(cx, &ws, id, &e).await,
                 "shell-agent" => shell_agent_smoke(cx, &ws, id, &e).await,
+                // Not in the company build (crate::COMPANY): resets, shots, pipeline; it has its own "company". Left
+                // out by cfg, not by the constant: a smoke's code after an await stays in this future otherwise.
+                #[cfg(not(feature = "company"))]
                 "resets" => resets_smoke(cx, &ws, &e).await,
                 "themes" => themes(cx, &ws, &e).await,
                 "wallpaper" => wallpaper(cx, &ws, &e).await,
                 "palette" => palette(cx, &ws, &e).await,
                 "settings-win" => settings_win(cx, &ws, &e).await,
+                #[cfg(not(feature = "company"))]
                 "shots" => shots(cx, &ws, &e).await,
                 "chat" => chat(cx, &ws, &e).await,
+                #[cfg(not(feature = "company"))]
                 "pipeline" => pipeline(cx, &ws, &e).await,
+                #[cfg(feature = "company")]
+                "company" => company(cx, &ws, &e).await,
+                #[cfg(not(feature = "company"))]
                 "pipeline-idle-typing" | "pipeline-idle-still" => {
                     // Open on a room with someone typing (g) or without (a), then nothing: what the typing minutes
                     // and the panel cost while idle (scripts\measure.ps1).
@@ -179,6 +187,7 @@ pub fn start(ws: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
                 }
                 // For screenshots of a pipeline log (NOOK_PIPELINE_EVENTS: a copy, e.g. of the real one): the list, or
                 // the room at NOOK_SMOKE_ROOM (its place in the list, 0 = newest).
+                #[cfg(not(feature = "company"))]
                 "look-pipe" => {
                     prompt(cx, &e).await;
                     act(cx, &ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
@@ -1793,9 +1802,64 @@ async fn chips_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     smoke::check(shown != wide && (if shown { rows2 < rows } else { rows2 > rows }), format!("status bar {wide} -> {shown}, rows {rows} -> {rows2}"));
 }
 
+/// The company build (crate::COMPANY) leaves out what it should, and the rest works: Codex's numbers still come
+/// from the (fake) app server, but no reset count shows on the chip or the status bar and no account menu has a reset
+/// row; the pipeline panel does not open and no key, command or settings page leads to it; the random picture
+/// fetches nothing; OpenCode's chip says nothing about a key. Same fakes as the resets smoke.
+#[cfg(feature = "company")]
+async fn company(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
+    use nook::accounts::Vendor;
+    prompt(cx, e).await;
+    // The fake server's own answer (2 resets held, never shown here), not a read that failed.
+    let served = |r: &serde_json::Value| r.get("error").is_none() && r.get("count").and_then(|c| c.as_i64()) == Some(2);
+    let read_back = until(cx, 20000, || read(cx, ws, |w| w.resets_state("default").0.as_ref().is_some_and(served)).unwrap_or(false)).await;
+    let five = read(cx, ws, |w| w.resets_state("default").1).flatten().and_then(|u| u.pointer("/windows/five_hour/pct").and_then(|p| p.as_f64()));
+    smoke::check(read_back && five == Some(88.), format!("codex usage from the read: {five:?}"));
+    let chip = read(cx, ws, |w| w.chip_detail("Codex:default")).flatten();
+    smoke::set("chip", format!("{chip:?}"));
+    smoke::check(chip.as_ref().is_some_and(|(main, _, card)| main == "88%" && !card.contains("초기화")), format!("chip {chip:?}"));
+    let status = read(cx, ws, |w| w.status_texts()).unwrap_or_default();
+    smoke::check(!status.is_empty() && !status.iter().any(|t| t.contains("초기화")), format!("status bar {status:?}"));
+    for v in [Vendor::Codex, Vendor::Claude] {
+        act(cx, ws, |w, _, cx| w.account_menu(Some(v), point(px(300.), px(60.)), cx));
+        let rows = read(cx, ws, |w| w.overlay_state().0).flatten().unwrap_or_default();
+        smoke::check(!rows.is_empty() && !rows.iter().any(|(l, _)| l.contains("초기화")), format!("{v:?} menu {rows:?}"));
+        key(cx, "escape", false);
+        wait(cx, 100).await;
+    }
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
+    smoke::check(!read(cx, ws, |w| w.pipe_open()).unwrap_or(true), "the pipeline panel opened");
+    let listed = crate::commands::command_list().iter().any(|c| c.id == "toggle-pipeline");
+    smoke::check(crate::keymap::action_of("toggle-pipeline").is_none() && !listed, format!("pipeline action: listed {listed}"));
+    smoke::check(crate::workspace::settings_section_id("orchestration").is_none(), "the 오케스트레이션 page is there");
+    act(cx, ws, |w, win, cx| w.random_wallpaper(win, cx));
+    let wp = read(cx, ws, |w| w.wallpaper_state()).unwrap();
+    smoke::check(!wp.4 && !wp.1, format!("random picture: {wp:?}"));
+    let oc = read(cx, ws, |w| w.chip_detail("OpenCode:opencode")).flatten();
+    smoke::check(oc.as_ref().is_some_and(|(_, _, card)| !card.contains("API")), format!("OpenCode chip {oc:?}"));
+    // settings.toml as this build writes it new: at start (this run's own data folder), and again when a save finds
+    // it deleted while running.
+    if !isolated() {
+        return;
+    }
+    let file = nook::config::path();
+    let clean = |t: &str| t.contains("[keys]") && !t.contains("[orchestration]") && !t.contains("toggle-pipeline");
+    let first = std::fs::read_to_string(&file).unwrap_or_default();
+    smoke::check(clean(&first), format!("first settings.toml: {first}"));
+    let removed = std::fs::remove_file(&file);
+    smoke::check(removed.is_ok() && !file.exists(), format!("settings.toml not deleted: {removed:?}"));
+    act(cx, ws, |w, win, cx| w.run_command("toggle-status-bar", win, cx));
+    // Written by that save (the default is "expanded"; the toggle saves another value).
+    let saved = |t: &str| t.contains("status_bar = ") && !t.contains("status_bar = \"expanded\"");
+    let again = until(cx, 3000, || std::fs::read_to_string(&file).is_ok_and(|t| saved(&t))).await;
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    smoke::check(again && clean(&text), format!("settings.toml written again: {text}"));
+}
+
 /// GPT resets read through a fake Codex app server (NOOK_SMOKE_RESETS + NOOK_CODEX_APP_SERVER, mine's resets smoke):
 /// the count on the card and status bar, the fresher numbers on the chip, using one from the account menu (asked
 /// first), then Claude's /limit-reset typed into a new Claude tab (the fake agent).
+#[cfg(not(feature = "company"))]
 async fn resets_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     use nook::accounts::Vendor;
     prompt(cx, e).await;
@@ -1913,6 +1977,7 @@ fn test_picture(path: &std::path::Path, w: u32, h: u32, a: [u8; 3], b: [u8; 3]) 
 /// shown as a chat (names, @mentions, replies, summaries, Jev's notes, who is typing), a brief loaded when opened, the
 /// chat taking its place, nothing read once closed; then a room started from this tab takes a pasted picture and a
 /// message, both typed into the tab.
+#[cfg(not(feature = "company"))]
 async fn pipeline(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     use crate::pipeline_model::Pos;
     prompt(cx, e).await;
@@ -2248,8 +2313,14 @@ async fn wallpaper(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     let (h, seed2) = hue(cx);
     smoke::set("desktop_colour", seed2.clone());
     smoke::check((200.0..290.0).contains(&h), format!("desktop picture's colour {seed2} (hue {h:.0})"));
-    // A random one (from the test file): its page kept as the source.
+    // A random one (from the test file): its page kept as the source. The company build fetches none.
     act(cx, ws, |w, win, cx| w.random_wallpaper(win, cx));
+    #[cfg(feature = "company")]
+    {
+        wait(cx, 500).await;
+        smoke::check(state(cx).2 == (300., 200.) && !state(cx).4 && state(cx).5.is_empty(), format!("company build: random did something {:?}", state(cx)));
+    }
+    #[cfg(not(feature = "company"))]
     smoke::check(shows(cx, (400., 225.)).await && !state(cx).4 && state(cx).5.starts_with("https://konachan.net/"), format!("random picture {:?}", state(cx)));
     let left = std::fs::read_dir(&data).map(|d| d.filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with("wallpaper.dl") || e.file_name().to_string_lossy().ends_with(".tmp"))).unwrap_or(false);
     smoke::check(!left, "a download or staged file was left behind");
@@ -2457,7 +2528,7 @@ async fn settings_win(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) 
     key_mods(cx, ",", true, false, false);
     wait(cx, 150).await;
     smoke::check(st(cx).0 && st(cx).1 == "general", format!("Ctrl+, opened {:?}", st(cx)));
-    for sec in ["look", "terminal", "keys", "accounts", "workspaces", "orchestration", "general"] {
+    for sec in ["look", "terminal", "keys", "accounts", "workspaces", "orchestration", "general"].into_iter().filter(|s| !(crate::COMPANY && *s == "orchestration")) {
         act(cx, ws, |w, _, cx| w.settings_test(Some(sec), None, cx));
         wait(cx, 120).await;
         smoke::check(st(cx).1 == sec, format!("section {sec}: {:?}", st(cx)));
@@ -2474,6 +2545,12 @@ async fn settings_win(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) 
     key(cx, "escape", false);
     wait(cx, 50).await;
     smoke::check(st(cx).0 && st(cx).2.is_none(), "Esc while recording should only stop recording");
+    // The company build has no 오케스트레이션 page: the next Esc closes the window.
+    if crate::COMPANY {
+        key(cx, "escape", false);
+        wait(cx, 100).await;
+        return smoke::check(!st(cx).0, "Esc did not close the window");
+    }
     // Astra's model: typed and saved with Enter; then typing undone with Esc, the window still open.
     act(cx, ws, |w, _, cx| w.settings_test(Some("orchestration"), None, cx));
     wait(cx, 100).await;
@@ -2497,6 +2574,7 @@ async fn settings_win(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) 
 /// The window as pictures (nook::instance::capture, off the UI thread) in NOOK_SMOKE_SHOTS: the terminal dark and
 /// light, home, glass over a picture, the palette, the theme panel, the settings window; each must not be blank
 /// and must be as dark or light as its theme.
+#[cfg(not(feature = "company"))]
 async fn shots(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     prompt(cx, e).await;
     let first_pane = read(cx, ws, |w| w.focused()).flatten();

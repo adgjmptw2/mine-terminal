@@ -354,13 +354,14 @@ impl Workspace {
                 lines.push(format!("{label} {}%{}{old}", w.pct.round() as i64, if left.is_empty() { String::new() } else { format!(" · {left}") }));
             }
         }
-        let note = if e.kind == Kind::Opencode { self.opencode_note() } else { String::new() };
+        // The company build reads no OpenCode usage (that takes its key from OpenCode's login file): no note why.
+        let note = if e.kind == Kind::Opencode && !crate::COMPANY { self.opencode_note() } else { String::new() };
         if !any {
             lines.push(if note.is_empty() { "사용량 없음".into() } else { note });
         } else if !note.is_empty() {
             lines.push(note);
         }
-        if e.kind == Kind::Codex {
+        if e.kind == Kind::Codex && !crate::COMPANY {
             let credit = resets_model::credit_text(e.name.as_deref().and_then(|n| self.reset_of(n)), resets_model::local_offset());
             if !credit.is_empty() {
                 lines.push(credit);
@@ -501,7 +502,7 @@ impl Workspace {
             let left = time_left(main.resets_at);
             let text = format!("{}{pct}%{}", if five { "" } else { "주간 " }, if left.is_empty() { String::new() } else { format!(" · {left}") });
             let week = if five { u.week.map(|w| (w.pct.round() as i64, resets_model::reset_hint(w.resets_at, now, offset))) } else { None };
-            let r = if kind == Kind::Codex { name.as_deref().and_then(|n| self.reset_of(n)) } else { None };
+            let r = if kind == Kind::Codex && !crate::COMPANY { name.as_deref().and_then(|n| self.reset_of(n)) } else { None };
             let credit = r.and_then(|r| r.get("count")).and_then(Value::as_f64).filter(|c| *c > 0.).map(|c| (c as i64, resets_model::credit_text(r, offset)));
             out.push(StatusItem { kind, pct, text, hint: resets_model::reset_hint(main.resets_at, now, offset), week, credit });
         }

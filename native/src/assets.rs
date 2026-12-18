@@ -1,5 +1,5 @@
-//! mine's own pictures for gpui (`svg().path(..)`): the agents' logos, read from what the nook lib embeds
-//! (`nook::assets::get`, the same files mine's page uses).
+//! mine's own pictures for gpui (`svg().path(..)`): the agents' logos, the same files mine's page uses (ui/icons/),
+//! embedded here one by one; not through `nook::assets::get`, which would bring all of mine's page into the exe.
 
 use std::borrow::Cow;
 
@@ -8,9 +8,38 @@ use nook::agents::Kind;
 
 pub struct Assets;
 
+macro_rules! icons {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../ui/", $name)) as &[u8])),*]
+    };
+}
+
+/// Every picture this window draws (`logo_in`).
+const FILES: &[(&str, &[u8])] = icons![
+    "icons/claude.svg",
+    "icons/codex.svg",
+    "icons/agy.svg",
+    "icons/opencode.svg",
+    "icons/avatars/claude.png",
+    "icons/avatars/codex.png",
+    "icons/avatars/agy.png",
+];
+
+/// The user's own OpenCode picture next to the exe (none ships).
+const OPENCODE_AVATAR: &str = "assets/avatars/opencode.png";
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok(nook::assets::get(path))
+        if path == OPENCODE_AVATAR {
+            let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+            return Ok(dir.and_then(|d| std::fs::read(d.join(path)).ok()).map(Cow::Owned));
+        }
+        let Some((_, embedded)) = FILES.iter().find(|(n, _)| *n == path) else { return Ok(None) };
+        // NOOK_UI_DIR (mine's page from a folder while working on it): its copy of the same picture.
+        if let Some(b) = nook::paths::env("NOOK_UI_DIR").and_then(|d| std::fs::read(std::path::Path::new(&d).join(path)).ok()) {
+            return Ok(Some(Cow::Owned(b)));
+        }
+        Ok(Some(Cow::Borrowed(*embedded)))
     }
 
     fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
@@ -49,7 +78,7 @@ fn logo_in(kind: Kind, size: f32, round: f32, fg: u32, fg2: u32, muted: u32) -> 
             Kind::Claude => Some("icons/avatars/claude.png"),
             Kind::Codex => Some("icons/avatars/codex.png"),
             Kind::Agy => Some("icons/avatars/agy.png"),
-            Kind::Opencode if opencode_avatar() => Some("assets/avatars/opencode.png"),
+            Kind::Opencode if opencode_avatar() => Some(OPENCODE_AVATAR),
             _ => None,
         };
         if let Some(path) = picture {

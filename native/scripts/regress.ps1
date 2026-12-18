@@ -4,8 +4,10 @@
 .EXAMPLE
   & native\scripts\regress.ps1
   & native\scripts\regress.ps1 -Only echo,ime
+  & native\scripts\regress.ps1 -Company     # the company build (cargo build --features company --target-dir target\company)
 #>
-param([string] $Exe = 'D:\nook\native\target\release\mine-native.exe', [string[]] $Only)
+param([string] $Exe, [string[]] $Only, [switch] $Company)
+if (-not $Exe) { $Exe = if ($Company) { 'D:\nook\native\target\company\release\mine-native.exe' } else { 'D:\nook\native\target\release\mine-native.exe' } }
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $root = Split-Path (Split-Path $PSScriptRoot)
 $base = Join-Path $root 'data\regress-native'
@@ -23,6 +25,8 @@ if ((Test-Path $ttf) -and -not (Test-Path (Join-Path $fontDir 'PretendardVariabl
 }
 # branch: the smoke makes its own repository under NOOK_SMOKE_BRANCH_ROOT, outside D:\nook (whose .git would answer).
 $all = 'echo', 'ime', 'latency', 'flood', 'exit', 'tabs', 'procmon', 'branch', 'churn', 'stream', 'mem', 'ui', 'links', 'settings', 'workspaces-a', 'workspaces-b', 'agents', 'agent-fail', 'accounts', 'switch', 'shell-agent', 'chips', 'resets', 'themes', 'wallpaper', 'palette', 'settings-win', 'shots', 'chat', 'pipeline'
+# The company build has no resets, shots or pipeline smokes; its own "company" checks what it leaves out.
+if ($Company) { $all = @($all | Where-Object { $_ -notin 'resets', 'shots', 'pipeline' }) + 'company' }
 # workspaces-a saves, workspaces-b starts again on the same data folder and checks what came back; the folder
 # "picked" for a new workspace is a test folder outside D:\nook.
 $pick = 'D:\mine-native-smoke\pick'
@@ -35,7 +39,9 @@ foreach ($n in $all) {
   New-Item -ItemType Directory -Force $home2 | Out-Null
   # The mark smokes that change settings or pictures look for: this folder is theirs, not a user's profile.
   Set-Content (Join-Path $home2 'smoke-home') 'regress.ps1'
-  $envs = @{ NOOK_HOME = $home2; NOOK_LOG = '1'; NOOK_SMOKE_BRANCH_ROOT = 'D:\mine-native-smoke' }
+  # NOOK_SMOKE_USAGE only where set below (one in the runner's environment would stand in for real reads), and no
+  # NOOK_NO_READERS left from a measuring run in the same session (it turns the fake readers off).
+  $envs = @{ NOOK_HOME = $home2; NOOK_LOG = '1'; NOOK_SMOKE_BRANCH_ROOT = 'D:\mine-native-smoke'; NOOK_SMOKE_USAGE = ''; NOOK_NO_READERS = '' }
   # A key in the runner's own environment would make mine leave Claude sessions on their accounts (switch, chat).
   foreach ($k in 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN') { $envs[$k] = '' }
   if ($n -like 'workspaces-*') { $envs.NOOK_SMOKE_WORKSPACES = '1'; $envs.NOOK_SMOKE_PICK = $pick }
@@ -64,7 +70,8 @@ foreach ($n in $all) {
     $envs.NOOK_SMOKE_USAGE = '[{"vendor":"claude","name":"default","windows":{"five_hour":{"pct":64,"resets_at":"2030-01-01T00:00:00Z"},"weekly":{"pct":40}}},{"vendor":"codex","name":"default","windows":{"weekly":{"pct":30}}},{"vendor":"agy","name":"agy","windows":{"five_hour":{"pct":90}}}]'
   }
   # resets: GPT resets from a fake Codex app server (2 resets, 88 % / 95 %; using one sets 0 %), never the real Codex.
-  if ($n -eq 'resets') {
+  # company: the same reads (its Codex numbers come from them; the resets held are not shown).
+  if ($n -in 'resets', 'company') {
     $state = Join-Path $base 'resets-state.json'; $log = Join-Path $base 'resets-log.jsonl'
     Remove-Item $state, $log -ErrorAction SilentlyContinue
     $envs.NOOK_SMOKE_RESETS = '1'; $envs.NOOK_CODEX_APP_SERVER = "node $root\tests\fixtures\fake-codex-app-server.mjs"
