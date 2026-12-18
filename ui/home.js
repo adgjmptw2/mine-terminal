@@ -171,7 +171,7 @@ function workspaces() {
     S.workspaces
       .map((w) => {
         const tabs = S.tabs.filter((t) => t.ws === w.id);
-        const n = tabs.length || (w.pending ? w.pending.tabs.length : 0);
+        const n = tabs.length;
         const st = shownState([...S.panes.values()].filter((p) => p.tab && p.tab.ws === w.id));
         return (
           `<button class="hrow${w.id === S.activeWs ? " on" : ""}" data-ws="${esc(w.id)}" title="${esc(w.path)}">${avatar(w)}` +

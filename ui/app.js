@@ -1,10 +1,10 @@
 // Page entry: shortcuts, messages from Rust, the title strip's window buttons, boot and the smoke-test bridge.
 import { NOOK, send, on } from "./ipc.js";
-import { S, termOptions, keyLabel, focusedPane, typingField } from "./state.js";
+import { S, termOptions, keyLabel, focusedPane, typingField, wsById } from "./state.js";
 import { compile, LABELS } from "./keymap.js";
 import { quotePath } from "./text.js";
 import { notice } from "./toasts.js";
-import { setNewTab, renderStatus, showAccountWarnings, initStatus, accountMenu, resetUsed, applyStatusBar, accountsArrived, setStripMerged } from "./statusbar.js";
+import { setNewTab, renderStatus, showAccountWarnings, initStatus, accountMenu, resetUsed, applyStatusBar, accountsArrived, setStripMerged, accountsFor } from "./statusbar.js";
 import { initStrip, stripStage, hiddenTabs } from "./titlebar.js";
 import { mergeUsage, putReads } from "./resets.js";
 import * as P from "./panes.js";
@@ -111,10 +111,18 @@ on("accounts", (m) => {
   showAccountWarnings(m.warnings);
 });
 on("stats", (m) => S.hooks.stats && S.hooks.stats(m));
+S.hooks.paneHead = (pane) => P.renderHead(pane);
 on("pane-accounts", (m) => {
   const pane = paneOf(m);
   if (!pane) return;
-  pane.accounts = { claude: m.claude, codex: m.codex };
+  // A PowerShell tab that takes later picks of its workspace at its next claude/codex (Rust's accounts::SHELL_SETUP)
+  // shows the workspace's accounts as they are now (a pick made while it was starting is the one it will use).
+  pane.follows = !!m.follows;
+  const mine = { claude: m.claude, codex: m.codex };
+  const now = pane.follows ? accountsFor(wsById(pane.tab.ws)) : mine;
+  // A workspace pick that is no longer listed: Rust fell back to its own, so show what it used.
+  const listed = (v) => S.accounts.list.some((a) => a.vendor === v && a.name === (wsById(pane.tab.ws)?.accounts || {})[v]);
+  pane.accounts = { claude: listed("claude") ? now.claude : mine.claude, codex: listed("codex") ? now.codex : mine.codex };
   pane.cwd = m.cwd || null;
   pane.folder = m.folder || null;
   pane.branch = m.branch || null;
@@ -181,6 +189,11 @@ on("close-requested", () => {
 on("drop", (m) => {
   const r = window.devicePixelRatio || 1;
   const target = document.elementFromPoint(m.x / r, m.y / r);
+  // On the pipeline panel: pictures for the room's message box, not paths for a terminal.
+  if (target && target.closest("#pipeline")) {
+    if (S.hooks.pipelineDrop) S.hooks.pipelineDrop(m.paths);
+    return;
+  }
   const el = target && target.closest(".pane");
   const p = el ? S.panes.get(Number(el.dataset.id)) : focusedPane();
   if (p && !p.ended && m.paths.length) {
@@ -334,7 +347,7 @@ async function boot() {
       pipeline: { toggle: togglePipeline, state: pipelineState },
       startsDrag,
       strip: { stage: stripStage, hidden: hiddenTabs },
-      agents: { pending: agentCheckPending, elapsedPending, newTab: P.newTab, split: P.splitFocused, wake: P.wake, goTo: P.goToPane },
+      agents: { pending: agentCheckPending, elapsedPending, newTab: P.newTab, split: P.splitFocused, goTo: P.goToPane },
     });
   }
 }

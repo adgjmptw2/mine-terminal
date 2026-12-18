@@ -2,6 +2,15 @@
 //! it keeps the webview's cache off the system drive when nook lives on another drive).
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+static DIR_NAME: OnceLock<&'static str> = OnceLock::new();
+
+/// The folder next to the program when NOOK_HOME is not set: "data" for mine; the native build sets "data-native" once,
+/// first thing, so both can sit next to the same conpty.dll without sharing (or locking) one data folder.
+pub fn set_default_dir_name(name: &'static str) {
+    let _ = DIR_NAME.set(name);
+}
 
 pub fn data_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("NOOK_HOME").filter(|v| !v.is_empty()) {
@@ -11,8 +20,8 @@ pub fn data_dir() -> PathBuf {
     }
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("data")))
-        .unwrap_or_else(|| PathBuf::from("data"))
+        .and_then(|p| p.parent().map(|d| d.join(DIR_NAME.get().copied().unwrap_or("data"))))
+        .unwrap_or_else(|| PathBuf::from(DIR_NAME.get().copied().unwrap_or("data")))
 }
 
 /// A `NOOK_*` setting from the environment; an empty value counts as unset (test runners "clear" variables by

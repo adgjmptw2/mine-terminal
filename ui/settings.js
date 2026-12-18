@@ -1,4 +1,4 @@
-// The settings window (Ctrl+, and the gear): 일반, 모양, 터미널, 단축키, 계정, 작업 공간. Each change is saved to settings.toml at once
+// The settings window (Ctrl+, and the gear): 일반, 모양, 터미널, 단축키, 계정, 작업 공간, 오케스트레이션. Each change is saved to settings.toml at once
 // (Rust keeps the file's comments and checks the value); the settings reload then redraws this window.
 import { S, keyLabel, focusedPane, esc, keepFocus } from "./state.js";
 import { send } from "./ipc.js";
@@ -9,7 +9,7 @@ import { colorOf } from "./workspace-model.js";
 import { promptBox } from "./overlays.js";
 import { setShortcut } from "./palette.js";
 import { closeMenu } from "./overlays.js";
-import { selectedName, selectAccount, wsLabel } from "./statusbar.js";
+import { selectedName, selectAccount, wsLabel, sendAddAccount } from "./statusbar.js";
 import { closeThemePanel, themeControlsHtml, themeClick, themeInput, themeChange } from "./theme-panel.js";
 
 const SECTIONS = [
@@ -19,6 +19,7 @@ const SECTIONS = [
   ["keys", "단축키"],
   ["accounts", "계정"],
   ["workspaces", "작업 공간"],
+  ["orchestration", "오케스트레이션"],
 ];
 
 let back = null;
@@ -46,6 +47,47 @@ const seg = (key, label, options) =>
   `<div class="srow2"><span class="sl">${label}</span><div class="seg" role="group" aria-label="${label}">${options
     .map(([v, l]) => `<button data-seg="${key}" data-v="${v}" class="${String(T()[key]) === String(v) ? "on" : ""}">${l}</button>`)
     .join("")}</div></div>`;
+
+// 오케스트레이션 (user 12/13): who plans, codes and reviews in the dev pipeline. mine only keeps [orchestration] in
+// settings.toml; the pipeline scripts read it (dev-pipeline/orchestration.py).
+const O = () => S.config.orchestration || {};
+
+function saveOrch(values) {
+  S.config.orchestration = { ...O(), ...values };
+  send({ t: "save-settings", section: "orchestration", values });
+}
+
+const oseg = (key, label, options) =>
+  `<div class="srow2"><span class="sl">${label}</span><div class="seg" role="group" aria-label="${label}">${options
+    .map(([v, l]) => `<button data-oseg="${key}" data-v="${v}" class="${String(O()[key]) === String(v) ? "on" : ""}">${l}</button>`)
+    .join("")}</div></div>`;
+
+const osw = (key, label) =>
+  `<div class="srow2"><span class="sl">${label}</span><button class="sw${O()[key] ? " on" : ""}" role="switch" aria-checked="${!!O()[key]}" aria-label="${label}" data-osw="${key}"><span></span></button></div>`;
+
+const DEPTH = [["auto", "자동"], ["high", "high"], ["xhigh", "xhigh"]];
+
+function orchestration() {
+  const o = O();
+  return (
+    `<div class="card"><div class="ct">기획</div>` +
+    oseg("plan_mode", "실행", [["auto", "자동"], ["always", "항상"], ["never", "안 함"]]) +
+    `<div class="srow2"><span class="sl">모델</span><span class="sn">Neon</span></div>` +
+    oseg("plan_depth", "깊이", DEPTH) +
+    `</div><div class="card"><div class="ct">코딩</div>` +
+    oseg("coder", "모델", [["auto", "자동"], ["opus", "Opus 고정"]]) +
+    oseg("code_effort", "깊이", DEPTH) +
+    `</div><div class="card"><div class="ct">검수</div>` +
+    oseg("review", "엔진", [["auto", "자동"], ["astra", "Astra"], ["astra+neon", "Astra+Neon"], ["neon", "Neon"]]) +
+    osw("allow_carbon", "Carbon 허용") +
+    `<div class="srow2"><label class="sl" for="s-astra">Astra 모델</label><input id="s-astra" class="field mono" data-otext="astra_model" value="${esc(o.astra_model || "")}" spellcheck="false"></div>` +
+    oseg("astra_effort", "Astra 깊이", [["high", "high"], ["xhigh", "xhigh"]]) +
+    `</div><div class="card"><div class="ct">반복·알림</div>` +
+    `<div class="srow2"><span class="sl">고치기 최대 횟수</span><div class="stepper"><button data-ostep="-1" aria-label="줄이기">−</button><span class="mono">${o.max_fix_rounds ?? 2}</span><button data-ostep="1" aria-label="늘리기">+</button></div></div>` +
+    osw("progress_chat", "단톡방 진행 알림") +
+    `</div>`
+  );
+}
 
 function look() {
   return `<div class="card look-card">${themeControlsHtml()}</div>`;
@@ -146,7 +188,7 @@ function render() {
     `<div class="stitle">설정</div>` +
     SECTIONS.map(([id, label]) => `<button class="nav${section === id ? " on" : ""}" data-sec="${id}">${label}</button>`).join("") +
     `<div class="fill"></div><button class="link" data-act="file">settings.toml 열기</button>`;
-  const body = { general, look, terminal, keys, accounts, workspaces }[section]();
+  const body = { general, look, terminal, keys, accounts, workspaces, orchestration }[section]();
   keepFocus(back, () => {
     back.querySelector(".snav").innerHTML = nav;
     back.querySelector(".sbody").innerHTML =
@@ -174,7 +216,8 @@ function onKey(ev) {
     }
     return render();
   }
-  if (ev.key === "Escape" && document.activeElement?.dataset?.text === undefined) {
+  const field = document.activeElement?.dataset;
+  if (ev.key === "Escape" && field?.text === undefined && field?.otext === undefined) {
     ev.preventDefault();
     ev.stopPropagation();
     closeSettings();
@@ -207,7 +250,7 @@ function onUp() {
 
 export const settingsOpen = () => !!back;
 
-/** Open (or move to) a section: "general" | "look" | "terminal" | "keys" | "accounts" | "workspaces"; without one,
+/** Open (or move to) a section: "general" | "look" | "terminal" | "keys" | "accounts" | "workspaces" | "orchestration"; without one,
  *  the last section shown. */
 export function openSettings(sec) {
   if (sec) section = sec;
@@ -230,14 +273,21 @@ export function openSettings(sec) {
     if (themeChange(ev)) return;
     const el = ev.target;
     if (el.dataset.text) saveTerminal({ [el.dataset.text]: el.value.trim() });
+    else if (el.dataset.otext) saveOrch({ [el.dataset.otext]: el.value.trim() });
   });
   back.addEventListener("input", themeInput);
+  back.addEventListener("focusout", (ev) => {
+    if (!afterField || !(ev.target.dataset.text || ev.target.dataset.otext)) return;
+    afterField = false;
+    setTimeout(() => back && settingsChanged(), 0);
+  });
   back.addEventListener("keydown", (ev) => {
-    if (!ev.target.dataset.text || ev.isComposing) return;
+    const d = ev.target.dataset;
+    if ((!d.text && !d.otext) || ev.isComposing) return;
     if (ev.key === "Enter") ev.target.blur();
     else if (ev.key === "Escape") {
       // Undo the typing and leave the field (no save); the next Escape closes the window.
-      ev.target.value = T()[ev.target.dataset.text] ?? "";
+      ev.target.value = (d.otext ? O()[d.otext] : T()[d.text]) ?? "";
       ev.target.blur();
       back.querySelector(".modal").focus();
       ev.preventDefault();
@@ -274,7 +324,11 @@ async function onClick(ev) {
   } else if (d.step) {
     const size = Math.max(6, Math.min(48, (T().font_size || 14) + Number(d.step)));
     saveTerminal({ font_size: size });
-  } else if (d.key) capture = { id: d.key };
+  // A switch flips what it shows (a reload may be waiting for a focused field to let go: Astra 12/13).
+  } else if (d.osw) saveOrch({ [d.osw]: !b.classList.contains("on") });
+  else if (d.oseg) saveOrch({ [d.oseg]: d.v });
+  else if (d.ostep) saveOrch({ max_fix_rounds: Math.max(1, Math.min(3, (O().max_fix_rounds ?? 2) + Number(d.ostep))) });
+  else if (d.key) capture = { id: d.key };
   else if (d.off) {
     S.config.keys = { ...S.config.keys, [d.off]: "" };
     setShortcut(d.off, "");
@@ -284,7 +338,7 @@ async function onClick(ev) {
     const label = d.add === "claude" ? "Claude" : "Codex";
     closeSettings();
     const name = await promptBox(`${label} 계정 이름`, `${label} ${n}`, "추가");
-    if (name) send({ t: "add-account", vendor: d.add, name });
+    if (name) sendAddAccount(d.add, name);
     return;
   } else if (d.rename) {
     closeSettings();
@@ -296,9 +350,15 @@ async function onClick(ev) {
   render();
 }
 
-// Settings reloads (after a save here, or an edit of the file) redraw the open window.
+// Settings reloads (after a save here, or an edit of the file) redraw the open window. Not while a text field has the
+// focus (the redraw would take it); then once it loses it, so no control is left showing an old value.
+let afterField = false;
 export function settingsChanged() {
-  if (!back || document.activeElement?.dataset?.text) return;
+  if (!back) return;
+  if (document.activeElement?.dataset?.text || document.activeElement?.dataset?.otext) {
+    afterField = true;
+    return;
+  }
   if (pressed) pending = true;
   else render();
 }

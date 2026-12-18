@@ -4,7 +4,7 @@ import { Pane } from "./terminal.js";
 import * as L from "./layout.js";
 import { send } from "./ipc.js";
 import { S, termOptions, keyLabel, focusedPane, esc, wsById, wsTabs, changed, sideChanged } from "./state.js";
-import { instantiate, LIMITS } from "./workspace-model.js";
+import { LIMITS } from "./workspace-model.js";
 import { notice } from "./toasts.js";
 import { toggleThemePanel } from "./theme-panel.js";
 import { openPalette } from "./palette.js";
@@ -103,10 +103,10 @@ function createPane(tab, id = S.nextPaneId++, kind = "shell") {
   return pane;
 }
 
-/** Programs running (not dormant, not ended): at most 32 at once. */
+/** Programs running (not ended): at most 32 at once. */
 const MAX_LIVE = 32;
 function roomForOne() {
-  const live = [...S.panes.values()].filter((p) => !p.dormant && !p.ended).length;
+  const live = [...S.panes.values()].filter((p) => !p.ended).length;
   if (live < MAX_LIVE) return true;
   notice(null, `한 번에 ${MAX_LIVE}개까지 열 수 있습니다`, "warn");
   return false;
@@ -187,7 +187,7 @@ let shownIds = "";
 const cwdOf = (tab) => (wsById(tab.ws) || {}).path;
 /** Starts a pane's program in its workspace's folder with that workspace's accounts (`only` replaces some, for
  *  this pane: a usage chip of another account). */
-const startIn = (pane, tab, only) => pane.start(cwdOf(tab), { ...accountsFor(wsById(tab.ws)), ...(only || {}) });
+const startIn = (pane, tab, only) => pane.start(cwdOf(tab), { ...accountsFor(wsById(tab.ws)), ...(only || {}) }, tab.ws);
 
 /** Tell Rust which panes are on screen (only those are sampled for CPU and memory). */
 function reportVisible() {
@@ -374,72 +374,6 @@ export function newTab(kind = "shell", only) {
   return pane;
 }
 
-/** A saved tab (workspace-model `load` format) brought back with fresh shells; not activated. */
-export function restoreTab(ws, saved) {
-  const tab = makeTab(ws);
-  const { root, panes } = instantiate(saved.layout, () => S.nextPaneId++);
-  tab.root = root;
-  tab.customTitle = saved.customTitle || null;
-  const focus = panes.find((p) => p.key === saved.focusKey) || panes[0];
-  tab.focus = focus.id;
-  tab.savedId = saved.id;
-  tab.body.hidden = true;
-  for (const info of panes) {
-    const pane = createPane(tab, info.id, info.kind);
-    pane.setVisible(false);
-    // An agent never starts by itself: it comes back as a card that starts it (or a shell) when asked.
-    if (info.dormant) {
-      pane.dormant = true;
-      pane.title = info.title || "";
-      showDormant(pane);
-    }
-  }
-  layoutTab(tab);
-  for (const id of L.paneIds(root)) {
-    const p = S.panes.get(id);
-    if (!p.dormant) startIn(p, tab);
-  }
-  setTabTitle(tab);
-  renderTabLogo(tab);
-  return tab;
-}
-
-/** The card over a restored agent pane: start it again, open a shell instead, or close. */
-function showDormant(pane) {
-  const card = document.createElement("div");
-  card.className = "dormant";
-  const label = A.AGENT_LABEL[pane.kind] || "";
-  const note = pane.title && pane.title !== label && !/\.exe"?$/i.test(pane.title) ? pane.title : cwdOf(pane.tab) || "";
-  card.innerHTML =
-    `<div class="dormant-card">${logo(pane.kind, 28)}<b>${esc(label)}</b><span class="dim">${esc(note)}</span>` +
-    `<div class="dormant-buttons"><button class="primary" data-a="start">새로 시작</button><button data-a="shell">셸로 열기</button>` +
-    `<button class="ib" data-a="close" aria-label="칸 닫기">${ICON.close()}</button></div></div>`;
-  card.addEventListener("click", (ev) => {
-    const b = ev.target.closest("button");
-    if (!b) return;
-    if (b.dataset.a === "close") return closePane(pane.id);
-    wake(pane, b.dataset.a === "start" ? pane.kind : "shell");
-  });
-  pane.el.querySelector(".tile").appendChild(card);
-}
-
-/** Starts a dormant pane as `kind`. */
-export function wake(pane, kind) {
-  if (!pane.dormant || !roomForOne()) return;
-  pane.dormant = false;
-  const card = pane.el.querySelector(".dormant");
-  if (card) card.remove();
-  pane.kind = kind;
-  A.attach(pane);
-  startIn(pane, pane.tab);
-  renderHead(pane);
-  renderTabLogo(pane.tab);
-  setTabTitle(pane.tab, "");
-  focusPane(pane.id);
-  reportVisible();
-  changed();
-}
-
 /** Show only the active workspace's tabs in the strip; the home screen when no tab is in front. */
 export function syncStrip() {
   let shown = 0;
@@ -483,8 +417,6 @@ export function redrawLogos() {
   }
   for (const p of S.panes.values()) {
     renderHead(p);
-    const img = p.dormant && p.el.querySelector(".dormant-card");
-    if (img && img.firstElementChild) img.firstElementChild.outerHTML = logo(p.kind, 28);
   }
 }
 

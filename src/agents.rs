@@ -40,7 +40,7 @@ impl Kind {
         }
     }
 
-    fn override_var(self) -> &'static str {
+    pub fn override_var(self) -> &'static str {
         match self {
             Kind::Claude => "NOOK_AGENT_CMD_CLAUDE",
             Kind::Codex => "NOOK_AGENT_CMD_CODEX",
@@ -133,15 +133,21 @@ fn through_cmd(line: &str) -> String {
 
 /// The command line that starts `kind` (with its arguments as given), or a short message to show.
 pub fn command_line(kind: Kind) -> Result<String, String> {
+    command_line_with(kind, "")
+}
+
+/// `command_line` with `extra` arguments after the program's own (inside cmd's quotes for a batch file).
+pub fn command_line_with(kind: Kind, extra: &str) -> Result<String, String> {
     if kind == Kind::Shell {
         return Err("셸은 agents로 시작하지 않습니다".into());
     }
+    let join = |line: String| if extra.is_empty() { line } else { format!("{line} {extra}") };
     if let Some(o) = crate::paths::env(kind.override_var()) {
         let line = o.to_string_lossy().into_owned();
-        return Ok(if is_batch(first_token(&line)) { through_cmd(&line) } else { line });
+        return Ok(if is_batch(first_token(&line)) { through_cmd(&join(line)) } else { join(line) });
     }
     let shown = quote(&locate(kind)?.to_string_lossy());
-    Ok(if is_batch(&shown) { through_cmd(&shown) } else { shown })
+    Ok(if is_batch(&shown) { through_cmd(&join(shown)) } else { join(shown) })
 }
 
 /// Where `kind`'s program is (PATH, then its usual folders), or a short message to show.

@@ -73,21 +73,32 @@ Rust(`x86_64-pc-windows-gnu`) + [wry](https://github.com/tauri-apps/wry)·[tao](
   패널이 열려 있을 때만 1초마다 크기를 보고 늘어난 줄만 읽음. 닫으면 읽기도 멈춤. 기록 파일이 이름을 댄 파일만 열 수 있음.
 - 기록은 jev.py·astra.py·agy-review.ps1이 한 줄씩 남김(`task_id`로 작업을 묶음, 없으면 같은 저장소의 최근 작업에 붙임).
   사이드 채팅과는 한 번에 하나만 열림.
+- 방은 인스타 DM처럼: 에이전트 말풍선은 왼쪽(같은 사람 연속은 붙임, 이름은 첫 줄 위·그림은 끝 줄 옆), 내 말은 오른쪽,
+  Jev 결정은 가운데 작은 글, 10분 넘게 떨어지면 시각 줄. 색은 테마 변수만, 움직이는 것 없음.
+- **방에서 보내기**: mine 탭의 Claude Code가 `jev.py start`를 부른 작업이면(시작 줄에 `pane`·`mine_run`·`claude_pid`)
+  아래 입력칸으로 보낸 말이 그 탭의 Claude Code 입력창에 `(단톡방) …`으로 붙여 넣어지고 Enter까지 쳐짐(여기서 친 것과
+  같음). 그 Claude(claude.exe, 그 pid)가 그 탭에서 앞에서 돌고 있고, 그 탭에서 뒤에 시작한 작업이 없을 때만 — 아니면
+  아무것도 안 치고 이유를 보여 줌. 보낸 말은 `actor: "user"` 줄로 events.jsonl에(스크립트와 같은 뮤텍스).
+  Claude 입력창에 쓰다 만 글이 있으면 그 뒤에 붙어서 같이 감.
+- 사진: Ctrl+V, 사진 단추, 패널에 끌어다 놓기. PNG·JPG·GIF·WebP 10MB까지, `data\pipeline-images`에 저장, Claude에는
+  경로로 감. 보내기 전에 뺀 사진은 지움.
 
 ## 작업 공간
 
 - 폴더 하나 = 작업 공간 하나. `+`로 Windows 폴더 선택 창에서 추가, 그 안의 새 탭·분할은 그 폴더에서 시작.
 - 바꾸면 탭 줄이 그 작업 공간 것으로 바뀌고 다른 작업 공간의 셸·에이전트는 계속 돎. 우클릭: 이름 바꾸기·경로
   복사·목록에서 빼기.
-- 다시 켜면 작업 공간·탭·분할·탭 이름·사이드바 상태가 돌아옴(`workspaces.json`). 열려 있던 작업 공간만 셸을
-  바로 띄우고 나머지는 처음 열 때.
+- 다시 켜면 작업 공간·사이드바 상태·작업 공간별 계정이 돌아오고(`workspaces.json`), 탭은 없이 홈에서 시작.
 - 작업 공간마다 새 탭에 쓸 Claude·Codex 계정을 따로 기억. 새 작업 공간은 마지막으로 고른 계정으로 시작.
 
 ## 계정·사용량·한도 초기화권
 
 - 목록은 Headroom의 `accounts.toml`(`[[claude]]`·`[[codex]]`)과 같이 씀. 파일이 없으면 도구마다 기본 폴더 하나.
   사용량 고리를 우클릭(또는 상태줄의 계정 단추, 설정 → 계정)해 고른 계정으로 **지금 작업 공간의 새 탭**이 열림
-  (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). 열린 탭은 처음 계정 그대로. 고리·홈·상태줄은 지금 작업 공간의 계정을 보여 줌. 계정 추가는 폴더를 만들고 공식 로그인을 새 탭에 한 번 띄움.
+  (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). 계정을 고르면 그 작업 공간의 열린 PowerShell 탭도 다음에 `claude`·`codex`를
+  칠 때 그 계정으로 뜸(탭을 열 때 PowerShell의 명령 찾기 훅을 걸어, 이름이 claude·codex면 실행 직전에
+  `data\accounts\live\<작업 공간>.json`의 폴더 변수를 넣음. 명령은 감싸지 않고 프롬프트도 안 건드림). 이미 돌고 있는
+  프로그램과 에이전트 탭은 처음 계정 그대로. 고리·홈·상태줄은 지금 작업 공간의 계정을 보여 줌. 계정 추가는 폴더를 만들고 공식 로그인을 새 탭에 한 번 띄움.
 - 사용량(5시간·주간)은 Headroom(`headroom status --json --offline`)이 모은 값을 1분에 한 번 읽어 보여 줌(최소화 중
   쉼). Headroom이 없으면 표시하지 않음.
 - **OpenCode Go**: `OPENCODE_API_KEY`가 있으면 공식 사용량 주소(`opencode.ai/inference/go/v1/usage`)에 1분에 한 번
@@ -201,7 +212,7 @@ node --test ui/tests/*.mjs     # 페이지 (화면 없는 부분)
 | `branch` | 앞에 있는 동안 브랜치 바뀜 표시, `.git` 지우면 사라짐 | 저장소 밖 폴더에 `.git\HEAD`(main)를 만들고 `settings.toml`의 `start_dir`로 |
 | `statusbar` | 상태줄 설정·팔레트 전환, ⚠가 고리로 옮김 | `ANTHROPIC_API_KEY=<아무 값>` |
 | `chat` | 사이드 채팅: 답·권한·질문 카드·중지·이어 하기, Codex, 비밀 질문 | `NOOK_CHAT_CMD_CLAUDE=node tests\fixtures\fake-claude-chat.mjs`, `NOOK_CHAT_CMD_CODEX=node tests\fixtures\fake-codex-chat.mjs` |
-| `pipeline` | 파이프라인 패널: 작업 목록·말풍선·브리프 읽기·채팅과 번갈아·닫으면 읽기 멈춤 | `NOOK_PIPELINE_EVENTS=<tests\fixtures\pipeline\events.template.jsonl의 {DIR}를 그 폴더로 바꾼 파일>` |
+| `pipeline` | 파이프라인 패널(단톡방): 작업 목록·안 읽음 점·말풍선·입력 중 표시·브리프 읽기·채팅과 번갈아·닫으면 읽기 멈춤 | `NOOK_PIPELINE_EVENTS=<tests\fixtures\pipeline\events.template.jsonl의 {DIR}를 그 폴더로, {NOW}를 지금 시각(yyyy-MM-dd HH:mm:ss)으로 바꾼 파일>` |
 | `idle3` | 탭 3개로 쉬기(끝나지 않음) | `scripts\measure.ps1`용 |
 
 시험 실행은 사용량(`NOOK_SMOKE_USAGE=1`)과 초기화권(`NOOK_SMOKE_RESETS=1`)을 켤 때만 읽음. 창 없이 확인하는

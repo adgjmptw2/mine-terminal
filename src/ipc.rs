@@ -21,6 +21,9 @@ pub enum In {
         /// What to run: the shell (default) or an agent.
         #[serde(default)]
         kind: crate::agents::Kind,
+        /// The pane's workspace: its PowerShell tabs follow that workspace's later picks (accounts::live_file).
+        #[serde(default)]
+        ws: Option<String>,
         /// The accounts of the pane's workspace; a tool left out uses the last pick.
         #[serde(default)]
         accounts: Option<crate::accounts::Selected>,
@@ -128,6 +131,30 @@ pub enum In {
         req: u32,
         path: String,
     },
+    /// The user's message in a room: typed into the pane running that task's Claude Code and logged (answered with
+    /// `pipeline-sent`). `images` are names `pipeline-image` gave.
+    PipelineSend {
+        req: u32,
+        task: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        images: Vec<String>,
+    },
+    /// A picture pasted into a room's message box, base64 (answered with `pipeline-image`).
+    PipelineImage {
+        req: u32,
+        data: String,
+    },
+    /// A picture dropped on the panel: one of the last drop's paths (answered with `pipeline-image`).
+    PipelineImportImage {
+        req: u32,
+        path: String,
+    },
+    /// A picture taken out of a message before it was sent: its file goes.
+    PipelineDiscardImage {
+        name: String,
+    },
     /// Read the GPT resets now (the usage chip was hovered); at most once a minute.
     ResetsRefresh,
     /// Use one GPT usage-limit reset of Codex account `name` (the page asked the user first).
@@ -169,11 +196,17 @@ pub enum In {
     SelectAccount {
         vendor: String,
         name: String,
+        /// The workspace the pick is for: its open PowerShell tabs follow it.
+        #[serde(default)]
+        ws: Option<String>,
     },
     /// Create an account folder (shared setup), list it and select it.
     AddAccount {
         vendor: String,
         name: String,
+        /// The workspace it was added from: its open PowerShell tabs follow the new account.
+        #[serde(default)]
+        ws: Option<String>,
     },
 }
 
@@ -260,11 +293,12 @@ pub fn pane_accounts(
     cwd: Option<&std::path::Path>,
     branch: Option<&str>,
     kind: crate::agents::Kind,
+    follows: bool,
 ) -> String {
     let folder = cwd.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
     let cwd = cwd.map(|p| p.display().to_string());
     json!({"t": "pane-accounts", "id": id, "claude": claude, "codex": codex, "cwd": cwd, "folder": folder,
-           "branch": branch, "kind": kind})
+           "branch": branch, "kind": kind, "follows": follows})
     .to_string()
 }
 
@@ -353,6 +387,20 @@ pub fn reset_used(v: &serde_json::Value) -> String {
     m.to_string()
 }
 
+/// A room message was typed into its pane (`error` empty) or not.
+pub fn pipeline_sent(req: u32, error: &str) -> String {
+    json!({"t": "pipeline-sent", "req": req, "ok": error.is_empty(), "error": error}).to_string()
+}
+
+/// A picture was kept for a room under `name`, or not (`error`).
+pub fn pipeline_image(req: u32, result: &Result<String, String>) -> String {
+    match result {
+        Ok(name) => json!({"t": "pipeline-image", "req": req, "name": name}),
+        Err(e) => json!({"t": "pipeline-image", "req": req, "error": e}),
+    }
+    .to_string()
+}
+
 pub fn decode_b64(s: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(s).ok()
 }
@@ -371,7 +419,7 @@ mod tests {
     fn parses_page_messages() {
         assert_eq!(
             parse(r#"{"t":"spawn","id":1,"cols":80,"rows":24}"#).unwrap(),
-            In::Spawn { id: 1, cols: 80, rows: 24, cwd: None, kind: crate::agents::Kind::Shell, accounts: None }
+            In::Spawn { id: 1, cols: 80, rows: 24, cwd: None, kind: crate::agents::Kind::Shell, ws: None, accounts: None }
         );
         assert_eq!(parse(r#"{"t":"input","id":2,"d":"ls\r"}"#).unwrap(), In::Input { id: 2, d: "ls\r".into() });
         assert_eq!(parse(r#"{"t":"win","op":"toggle-max"}"#).unwrap(), In::Win { op: WinOp::ToggleMax });

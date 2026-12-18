@@ -34,6 +34,34 @@ pub fn pick_folder(owner: isize, initial: Option<&Path>, title: &str) -> Option<
     }
 }
 
+/// The folder picker for a caller whose own thread must keep running its window loop (mine-native: gpui's): call it
+/// on a thread of its own; COM is set up there (apartment-threaded) for the dialog.
+pub fn pick_folder_on_own_thread(owner: isize, initial: Option<&Path>, title: &str) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let path = pick_folder(owner, initial, title);
+        if com {
+            CoUninitialize();
+        }
+        path
+    }
+}
+
+/// `pick_image` for a caller whose own thread must keep running its window loop (mine-native: gpui's), on a thread
+/// of its own as `pick_folder_on_own_thread`.
+pub fn pick_image_on_own_thread(owner: isize, title: &str) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let path = pick_image(owner, title);
+        if com {
+            CoUninitialize();
+        }
+        path
+    }
+}
+
 /// A PNG, JPEG or WebP file chosen over `owner` (modal), or None if cancelled.
 pub fn pick_image(owner: isize, title: &str) -> Option<PathBuf> {
     unsafe {
@@ -52,4 +80,20 @@ pub fn pick_image(owner: isize, title: &str) -> Option<PathBuf> {
         CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
         path.map(PathBuf::from)
     }
+}
+
+/// Windows' colour dialog over `owner`, starting at `initial` (0xrrggbb); the colour chosen, or None if cancelled.
+/// Modal: call it on a thread of its own from a window loop that must keep running (mine-native).
+pub fn pick_color(owner: isize, initial: u32) -> Option<u32> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
+    // COLORREF is 0x00bbggrr.
+    let swap = |c: u32| ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff);
+    let mut custom = [0u32; 16];
+    let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+    cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+    cc.hwndOwner = owner as _;
+    cc.rgbResult = swap(initial);
+    cc.lpCustColors = custom.as_mut_ptr();
+    cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+    (unsafe { ChooseColorW(&mut cc) } != 0).then(|| swap(cc.rgbResult))
 }

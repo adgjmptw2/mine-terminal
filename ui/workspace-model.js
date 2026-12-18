@@ -8,7 +8,8 @@
 //   layout: { type: "pane", key, kind, title? } | { type: "split", dir: "row" | "col", ratio, a, b }
 //
 // In memory, layout.js trees use numeric pane ids that change every run; the file uses keys ("p-1"), mapped on
-// save and load. Panes that ran an agent come back as dormant cards: nothing starts by itself.
+// save and load. mine saves no tabs any more (12/13: every start is on the home screen); `load` still reads an older
+// file's tabs and `instantiate` builds a layout from one, for the tests.
 
 import { MIN_RATIO } from "./layout.js";
 

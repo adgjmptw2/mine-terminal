@@ -165,6 +165,10 @@ fn opencode_usage_at(url: &str, key: &str) -> Option<Value> {
     let text = String::from_utf8_lossy(&out.stdout);
     let (body, code) = text.rsplit_once('\n')?;
     let code: u16 = code.trim().parse().ok()?;
+    // 000: no answer at all (offline, timed out): not an answer to show (the last numbers stay).
+    if code == 0 {
+        return None;
+    }
     Some(opencode_entry(code, body))
 }
 

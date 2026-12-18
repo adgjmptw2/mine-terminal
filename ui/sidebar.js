@@ -112,7 +112,7 @@ function renderExpanded() {
   const list = S.workspaces
     .map((ws) => {
       const tabs = S.tabs.filter((t) => t.ws === ws.id);
-      const count = tabs.length || (ws.pending ? ws.pending.tabs.length : 0);
+      const count = tabs.length;
       if (ws.id !== S.activeWs) {
         const badge = wsBadge(ws.id);
         return (

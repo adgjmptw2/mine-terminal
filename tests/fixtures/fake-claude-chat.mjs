@@ -1,9 +1,22 @@
 // Offline stand-in for `claude -p --input-format stream-json --output-format stream-json …` in smoke tests: the same
 // line shapes as the real one (see Aynx's recordings in ui/tests/fixtures/chat), no network, no tokens.
 // A message containing "perm" asks permission for a command, "ask" asks a question, "long" streams until interrupted.
+// With FAKE_CLAUDE_SESSIONS=<folder> it keeps a transcript as Claude Code does (<config>\\projects\\<folder key>\\<id>.jsonl),
+// only when the config folder is inside that test folder.
 import readline from "node:readline";
+import fs from "node:fs";
+import path from "node:path";
 
 const SESSION = "11111111-2222-4333-8444-00000000a001";
+{
+  const root = process.env.FAKE_CLAUDE_SESSIONS;
+  const conf = process.env.CLAUDE_CONFIG_DIR || path.join(process.env.USERPROFILE || "", ".claude");
+  if (root && path.resolve(conf).toLowerCase().startsWith(path.resolve(root).toLowerCase() + path.sep)) {
+    const dir = path.join(conf, "projects", process.cwd().replace(/[^a-zA-Z0-9]/g, "-"));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, `${SESSION}.jsonl`), "{}\n");
+  }
+}
 const out = (v) => process.stdout.write(JSON.stringify(v) + "\n");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const resumed = process.argv.includes("--resume") ? process.argv[process.argv.indexOf("--resume") + 1] : "";

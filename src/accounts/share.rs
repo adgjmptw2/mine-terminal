@@ -62,22 +62,40 @@ pub fn provision(vendor: Vendor, source: &Path, target: &Path) -> Report {
         return r;
     }
     let record_path = target.join(RECORD);
-    if !record_path.is_file() {
-        let empty = !target.exists() || std::fs::read_dir(target).is_ok_and(|mut d| d.next().is_none());
+    // Looked at once (a second look could see it mid-rename and take the folder for a new one).
+    let has_record = record_path.is_file();
+    if !has_record {
+        // Empty but for nook's own temp files (a write that could not finish): still new.
+        let empty = !target.exists()
+            || std::fs::read_dir(target).is_ok_and(|d| d.flatten().all(|e| e.file_name().to_string_lossy().ends_with(".nook-tmp")));
         if !empty {
             r.kept.push("(mine이 만들지 않은 폴더)".into());
             return r;
         }
     }
+    // A record that is there but cannot be read now (locked, damaged): nothing is done this time. Read as empty, every
+    // key and file would count as never synced and the account's own values would be written over.
+    let (mut record, record_text): (Record, Option<String>) = if has_record {
+        match std::fs::read_to_string(&record_path).ok().and_then(|t| serde_json::from_str(&t).ok().map(|r| (r, t))) {
+            Some((rec, text)) => (rec, Some(text)),
+            None => {
+                r.errors.push(format!("{RECORD}: 읽지 못함"));
+                return r;
+            }
+        }
+    } else {
+        (Record::default(), None)
+    };
     if let Err(e) = std::fs::create_dir_all(target) {
         r.errors.push(format!("{}: {e}", target.display()));
         return r;
     }
-    let mut record: Record =
-        std::fs::read_to_string(&record_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     // Mark the folder as nook's before anything else lands in it.
-    if !record_path.is_file() {
-        let _ = write_atomic(&record_path, b"{}");
+    if record_text.is_none()
+        && let Err(e) = write_atomic(&record_path, b"{}")
+    {
+        r.errors.push(format!("{RECORD}: {e}"));
+        return r;
     }
     let (dirs, files) = match vendor {
         Vendor::Claude => (CLAUDE_DIRS, CLAUDE_FILES),
@@ -101,8 +119,12 @@ pub fn provision(vendor: Vendor, source: &Path, target: &Path) -> Report {
         let claude_json = source.parent().unwrap_or(source).join(".claude.json");
         seed_claude_json(&claude_json, &target.join(".claude.json"), &mut r);
     }
-    if let Ok(text) = serde_json::to_string_pretty(&record) {
-        let _ = write_atomic(&record_path, text.as_bytes());
+    // Written only when it changed (a tab start that synced nothing writes nothing).
+    if let Ok(text) = serde_json::to_string_pretty(&record)
+        && record_text.as_deref() != Some(text.as_str())
+        && let Err(e) = write_atomic(&record_path, text.as_bytes())
+    {
+        r.errors.push(format!("{RECORD}: {e}"));
     }
     r
 }
@@ -154,6 +176,13 @@ fn copy_file(source: &Path, target: &Path, name: &str, record: &mut Record, r: &
             return;
         }
         (Ok(_), Some(d)) if *d == digest => return,
+        // The source changed, and so did the account's copy since nook wrote it: the account's own now (kept, and no
+        // longer synced).
+        (Ok(_), Some(d)) if std::fs::read(target).map_or(true, |t| hash(&t) != *d) => {
+            record.files.remove(name);
+            r.kept.push(name.to_string());
+            return;
+        }
         (Err(e), _) if e.kind() != io::ErrorKind::NotFound => {
             r.errors.push(format!("{name}: {e}"));
             return;
@@ -187,7 +216,8 @@ fn claude_md(source: &Path, target: &Path, r: &mut Report) {
 }
 
 /// Key by key: a key the default folder changed (or added, or removed) since the last sync is applied to the
-/// account's copy; every other key keeps the account's value.
+/// account's copy, unless the account changed that key itself since (then its value stays, a `/model` or a
+/// permission list of its own); every other key keeps the account's value.
 fn merge_settings(source: &Path, target: &Path, record: &mut Record, r: &mut Report) {
     let Some(src) = read_object(source) else { return };
     let digests: BTreeMap<String, String> =
@@ -196,8 +226,12 @@ fn merge_settings(source: &Path, target: &Path, record: &mut Record, r: &mut Rep
         r.kept.push("settings.json".into());
         return;
     }
+    let mut changed = false;
     let merged = match std::fs::read_to_string(target) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => src.clone(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            changed = true;
+            src.clone()
+        }
         Err(_) => {
             // There but unreadable (locked, not UTF-8): never overwrite it.
             r.kept.push("settings.json".into());
@@ -216,12 +250,24 @@ fn merge_settings(source: &Path, target: &Path, record: &mut Record, r: &mut Rep
                     if last.get(&k) == digests.get(&k) {
                         continue;
                     }
+                    // The account's own: synced before and its value is not what was written then; or never synced and
+                    // the account set it itself (before the default folder had it, or to something else).
+                    let own = match last.get(&k) {
+                        Some(d) => cur.get(&k).map(|v| hash(v.to_string().as_bytes())).as_ref() != Some(d),
+                        None => cur.get(&k).is_some_and(|v| src.get(&k) != Some(v)),
+                    };
+                    if own {
+                        continue;
+                    }
                     match src.get(&k) {
                         Some(v) => {
-                            cur.insert(k, v.clone());
+                            if cur.get(&k) != Some(v) {
+                                cur.insert(k, v.clone());
+                                changed = true;
+                            }
                         }
                         None => {
-                            cur.remove(&k);
+                            changed |= cur.remove(&k).is_some();
                         }
                     }
                 }
@@ -229,8 +275,8 @@ fn merge_settings(source: &Path, target: &Path, record: &mut Record, r: &mut Rep
             }
         }
     };
-    let unchanged = read_object(target).is_some_and(|t| t == merged);
-    if !unchanged {
+    // Written only when the merge changed something (never a second read that could be the tool's newer file).
+    if changed {
         let text = serde_json::to_string_pretty(&Value::Object(merged)).unwrap_or_default();
         if let Err(e) = write_atomic(target, text.as_bytes()) {
             r.errors.push(format!("settings.json: {e}"));
@@ -245,14 +291,24 @@ fn merge_settings(source: &Path, target: &Path, record: &mut Record, r: &mut Rep
 /// A new account's `.claude.json` starts with only the default one's `projects` (trust and allowed tools per
 /// folder). Written once; Claude Code owns the file after that.
 fn seed_claude_json(source: &Path, target: &Path, r: &mut Report) {
-    if target.exists() {
+    if std::fs::symlink_metadata(target).is_ok() {
         return;
     }
     let projects = read_object(source).and_then(|o| o.get("projects").cloned()).unwrap_or(Value::Object(Map::new()));
     let mut seed = Map::new();
     seed.insert("projects".into(), projects);
-    match write_atomic(target, Value::Object(seed).to_string().as_bytes()) {
+    // Written whole aside, then moved in only if still not there (the tool may have written its own meanwhile: never
+    // replaced, and never seen half-written).
+    let made = write_beside(target, Value::Object(seed).to_string().as_bytes()).and_then(|tmp| {
+        let moved = move_no_replace(&tmp, target);
+        if moved.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        moved
+    });
+    match made {
         Ok(()) => r.synced.push(".claude.json (projects)".into()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => r.errors.push(format!(".claude.json: {e}")),
     }
 }
@@ -262,9 +318,37 @@ fn read_object(p: &Path) -> Option<Map<String, Value>> {
 }
 
 fn write_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = p.with_file_name(format!("{}.nook-tmp", p.file_name().and_then(|n| n.to_str()).unwrap_or("file")));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, p)
+    let tmp = write_beside(p, bytes)?;
+    std::fs::rename(&tmp, p).inspect_err(|_| {
+        // Not left behind (it would make a new folder look like someone else's).
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// `bytes` in a temp file next to `p` with a name of its own (another mine provisioning the same folder at once must
+/// not write into it); its path.
+fn write_beside(p: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_file_name(format!("{}.{}-{n}.nook-tmp", p.file_name().and_then(|n| n.to_str()).unwrap_or("file"), std::process::id()));
+    std::fs::write(&tmp, bytes).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(tmp)
+}
+
+/// Moves `from` to `to` unless `to` exists (then AlreadyExists), in one step.
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    // No MOVEFILE_REPLACE_EXISTING: an existing target makes it fail.
+    if unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) } != 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    // ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+    if matches!(e.raw_os_error(), Some(80) | Some(183)) { Err(io::Error::new(io::ErrorKind::AlreadyExists, e)) } else { Err(e) }
 }
 
 /// FNV-1a 64, hex. Only to notice changes, not for security.
@@ -432,24 +516,106 @@ mod tests {
     }
 
     #[test]
-    fn copies_refresh_only_when_the_source_changes() {
+    fn copies_refresh_only_when_the_source_changes_and_the_account_did_not() {
         let t = Tmp::new("d");
         let (src, dst) = (t.0.join("src"), t.0.join("acct"));
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("config.toml"), "model = \"a\"\n").unwrap();
+        std::fs::write(src.join("AGENTS.md"), "v1").unwrap();
         std::fs::write(src.join("auth.json"), "{}").unwrap();
         provision(Vendor::Codex, &src, &dst);
+        // The account's own edit (Codex trusting a folder there) stays, also when the source changes later; that file
+        // is the account's from then on.
         std::fs::write(dst.join("config.toml"), "model = \"a\"\n[projects.'D:\\x']\ntrust_level = \"trusted\"\n")
             .unwrap();
-        provision(Vendor::Codex, &src, &dst);
-        assert!(
-            std::fs::read_to_string(dst.join("config.toml")).unwrap().contains("trusted"),
-            "kept until the source changes"
-        );
         std::fs::write(src.join("config.toml"), "model = \"b\"\n").unwrap();
+        let r = provision(Vendor::Codex, &src, &dst);
+        assert!(r.kept.contains(&"config.toml".to_string()));
+        assert!(std::fs::read_to_string(dst.join("config.toml")).unwrap().contains("trusted"), "the account's edit is kept");
+        // A copy the account left alone follows the source.
+        std::fs::write(src.join("AGENTS.md"), "v2").unwrap();
         provision(Vendor::Codex, &src, &dst);
-        assert_eq!(std::fs::read_to_string(dst.join("config.toml")).unwrap(), "model = \"b\"\n");
+        assert_eq!(std::fs::read_to_string(dst.join("AGENTS.md")).unwrap(), "v2");
         assert!(!dst.join("auth.json").exists());
+    }
+
+    #[test]
+    fn a_setting_the_account_changed_is_not_overwritten_by_a_later_source_change() {
+        let (_t, src, dst) = setup("own-setting");
+        provision(Vendor::Claude, &src, &dst);
+        // The account narrows its status line; the default folder changes its own later.
+        std::fs::write(dst.join("settings.json"), r#"{"model":"a","statusLine":{"command":"mine"}}"#).unwrap();
+        std::fs::write(src.join("settings.json"), r#"{"model":"b","statusLine":{"command":"z"}}"#).unwrap();
+        provision(Vendor::Claude, &src, &dst);
+        let v = read_object(&dst.join("settings.json")).unwrap();
+        assert_eq!(v["statusLine"]["command"], "mine", "the account's own object stays whole");
+        assert_eq!(v["model"], "b", "a key the account left alone follows the source");
+    }
+
+    #[test]
+    fn a_key_the_account_set_before_the_default_had_it_stays() {
+        let (_t, src, dst) = setup("own-before");
+        provision(Vendor::Claude, &src, &dst);
+        // The account sets a key the default folder does not have; later the default gets one of its own.
+        std::fs::write(dst.join("settings.json"), r#"{"model":"a","statusLine":{"command":"x"},"permissions":{"allow":["mine"]}}"#).unwrap();
+        provision(Vendor::Claude, &src, &dst);
+        std::fs::write(src.join("settings.json"), r#"{"model":"a","statusLine":{"command":"x"},"permissions":{"allow":["theirs"]}}"#).unwrap();
+        provision(Vendor::Claude, &src, &dst);
+        let v = read_object(&dst.join("settings.json")).unwrap();
+        assert_eq!(v["permissions"]["allow"][0], "mine");
+    }
+
+    #[test]
+    fn a_left_over_temp_file_does_not_make_a_new_folder_someone_elses() {
+        let (_t, src, dst) = setup("tmp-left");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join(".nook-sync.json.1-0.nook-tmp"), "{}").unwrap();
+        let r = provision(Vendor::Claude, &src, &dst);
+        assert!(r.errors.is_empty() && !r.linked.is_empty(), "{r:?}");
+        assert!(dst.join(RECORD).is_file());
+    }
+
+    #[test]
+    fn seeding_never_replaces_an_existing_claude_json() {
+        let t = Tmp::new("seed-keep");
+        let (src, dst) = (t.0.join("s.json"), t.0.join("d.json"));
+        std::fs::write(&src, r#"{"projects":{"a":1},"oauthAccount":{"x":1}}"#).unwrap();
+        let mut r = Report::default();
+        seed_claude_json(&src, &dst, &mut r);
+        assert_eq!(read_object(&dst).unwrap().get("projects").unwrap()["a"], 1);
+        assert!(read_object(&dst).unwrap().get("oauthAccount").is_none());
+        std::fs::write(&dst, r#"{"own":true}"#).unwrap();
+        seed_claude_json(&src, &dst, &mut Report::default());
+        assert_eq!(read_object(&dst).unwrap()["own"], true);
+        // Moving onto an existing file fails as AlreadyExists (never replaces).
+        let tmp = write_beside(&dst, b"x").unwrap();
+        assert_eq!(move_no_replace(&tmp, &dst).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn an_unreadable_record_means_nothing_is_done() {
+        let (_t, src, dst) = setup("bad-record");
+        provision(Vendor::Claude, &src, &dst);
+        std::fs::write(dst.join("settings.json"), r#"{"model":"mine","statusLine":{"command":"x"}}"#).unwrap();
+        std::fs::write(dst.join(RECORD), "{broken").unwrap();
+        std::fs::write(src.join("settings.json"), r#"{"model":"other","statusLine":{"command":"x"}}"#).unwrap();
+        let r = provision(Vendor::Claude, &src, &dst);
+        assert!(!r.errors.is_empty());
+        assert_eq!(read_object(&dst.join("settings.json")).unwrap()["model"], "mine");
+    }
+
+    #[test]
+    fn a_folder_not_made_yet_inside_the_default_one_is_refused() {
+        let t = Tmp::new("inside-default");
+        let src = t.0.join("home").join(".claude");
+        std::fs::create_dir_all(&src).unwrap();
+        // Inside, under another spelling (.. and a trailing part that does not exist yet).
+        let inside = t.0.join("home").join("x").join("..").join(".claude").join("work");
+        assert!(crate::accounts::nested(&src, &inside));
+        let r = provision(Vendor::Claude, &src, &inside);
+        assert_eq!(r, Report::default());
+        assert!(!src.join("work").exists(), "nothing made inside the default folder");
     }
 
     #[test]

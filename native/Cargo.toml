@@ -1,0 +1,43 @@
+# mine-native: the spike for moving mine's UI from WebView2 to native Rust (plan/native/plan-brief.md, Neon's plan
+# in D:\ERCraft-work\agy-review\out\20261211-171401-neon-xhigh.md). Its own workspace so the current mine is untouched.
+[package]
+name = "mine-native"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+# No default features: "windows-manifest" compiles an .rc file, which this windows-gnu toolchain cannot (no windres).
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false }
+# The VT parser, grid, scrollback and selection (Apache-2.0); not its own PTY layer: ours below.
+alacritty_terminal = { version = "0.26", default-features = false }
+# mine itself, for its ConPTY code (src/pty: sideloaded conpty.dll 1.25, jobs) and config. The webview parts come
+# along for now; Neon's plan splits them behind a feature before phase 1.
+nook = { path = ".." }
+# Arrow keys and Backspace step over a whole emoji (skin tone, ZWJ family), not one code point of it.
+unicode-segmentation = "1.14"
+futures = "0.3"
+# agent_state.rs: each tool's words (mine's agent-state.js patterns); already in the tree through alacritty.
+regex = "1"
+serde_json = "1"
+raw-window-handle = "0.6"
+# The background picture (decode, scale, blur): already in the tree through gpui, these formats only.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[build-dependencies]
+embed-manifest = "1.5"
+
+# gpui 0.3.0 with two changes (build.rs: no .rc compile on windows-gnu; window.rs: a file drop is pointer input, else
+# a drop right after typing is lost); copied from crates.io, Apache-2.0
+# (vendor/gpui/LICENSE-APACHE). Refresh with native/get-gpui.sh.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+
+[profile.release]
+# Smaller and leaner: unused webview code from the nook lib is dropped.
+lto = "thin"
+strip = true

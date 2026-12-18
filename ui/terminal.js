@@ -71,6 +71,11 @@ export class Pane {
       fontSize: opts.fontSize,
       lineHeight: opts.lineHeight,
       cursorBlink: opts.cursorBlink,
+      // A bar between cells, like Windows Terminal: with a block over a character it was unclear which one
+      // Backspace (left of the bar) or Delete (right of it) removes (user 12/11). Programs may still ask for another.
+      cursorStyle: "bar",
+      cursorWidth: 2,
+      cursorInactiveStyle: "bar",
       scrollback: opts.scrollback,
       theme: opts.theme || THEME,
       allowTransparency: !!opts.transparent,
@@ -207,8 +212,9 @@ export class Pane {
     }
   }
 
-  /** Size the terminal to the pane and start the shell at that size (in `cwd` and with `accounts` if given). */
-  start(cwd, accounts) {
+  /** Size the terminal to the pane and start the shell at that size (in `cwd` and with `accounts` if given; `ws`:
+   *  the workspace, whose later account picks a PowerShell tab follows). */
+  start(cwd, accounts, ws) {
     this.fitNow(false);
     this.size = [this.term.cols, this.term.rows];
     this.send({
@@ -219,6 +225,7 @@ export class Pane {
       kind: this.kind || "shell",
       ...(cwd ? { cwd } : {}),
       ...(accounts ? { accounts } : {}),
+      ...(ws ? { ws } : {}),
     });
     this.spawned = true;
   }

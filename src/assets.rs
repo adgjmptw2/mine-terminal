@@ -77,6 +77,10 @@ pub fn get(path: &str) -> Option<Cow<'static, [u8]>> {
     if path.contains("..") || path.contains('\\') || path.contains(':') {
         return None;
     }
+    // Pictures sent in the pipeline panel's rooms (only names it made).
+    if let Some(name) = path.strip_prefix("pipeline-images/").filter(|n| crate::pipeline::image_name_ok(n)) {
+        return std::fs::read(crate::pipeline::images_dir().join(name)).ok().map(Cow::Owned);
+    }
     // The background picture lives in the data folder (only these names).
     if let Some(name) = path.strip_prefix("data/").filter(|n| crate::config::is_wallpaper_name(n)) {
         return std::fs::read(crate::paths::data_dir().join(name)).ok().map(Cow::Owned);
@@ -116,6 +120,7 @@ pub fn content_type(path: &str) -> &'static str {
         "json" => "application/json",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "gif" => "image/gif",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "woff2" => "font/woff2",

@@ -2,10 +2,15 @@
 //! step to `events.jsonl` (D:\ERCraft-work\dev-pipeline, or `NOOK_PIPELINE_EVENTS`). While the panel is open nook
 //! reads it: the last 2 MB at first, then what was appended, checked once a second (one metadata call). The lines go
 //! to the page as they are. The page asks for a brief or an answer by path: only paths the file itself names are
-//! read, at most 256 KB. Nothing runs while the panel is closed, and nothing is ever written.
+//! read, at most 256 KB. Nothing runs while the panel is closed.
+//!
+//! The one thing written: what the user says in a room (12/13, "내가 메시지를 보내면 여기에 보낸 거랑 같은 효과"). It is
+//! typed into the pane where that task's Claude Code runs (the pane `jev.py start` recorded from MINE_PANE/MINE_RUN)
+//! and appended as an `actor: "user"` line, under the scripts' own mutex. Pictures pasted or dropped in a room are
+//! kept in `<data>\pipeline-images` and given to Claude Code by path.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -118,9 +123,43 @@ fn look(path: &Path, t: &mut Tail, first: u64) -> Option<(bool, Vec<String>, boo
     (reset || !lines.is_empty()).then_some((reset, lines, false))
 }
 
-pub fn lines_message(reset: bool, lines: &[String], missing: bool, path: &Path) -> String {
-    json!({"t": "pipeline-lines", "reset": reset, "lines": lines, "missing": missing, "path": path.to_string_lossy()})
+/// `run`: this mine's run id (MINE_RUN in its panes): rooms started in another run cannot be written to.
+pub fn lines_message(reset: bool, lines: &[String], missing: bool, path: &Path, run: &str) -> String {
+    json!({"t": "pipeline-lines", "reset": reset, "lines": lines, "missing": missing, "path": path.to_string_lossy(), "run": run})
         .to_string()
+}
+
+/// Where a task's Claude Code runs, from its start line (`jev.py start` records MINE_PANE, MINE_RUN and the pid of the
+/// claude.exe it runs under): the room writes only while that very process still runs in that pane.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Start {
+    pub pane: String,
+    pub run: String,
+    pub repo: String,
+    pub claude: String,
+}
+
+/// A start line's task id and where it ran (None for other lines, or a start from outside mine).
+fn start_of(line: &str) -> Option<(String, Start)> {
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    if s("kind") != "start" || s("task_id").is_empty() || s("pane").is_empty() || s("mine_run").is_empty() {
+        return None;
+    }
+    Some((s("task_id"), Start { pane: s("pane"), run: s("mine_run"), repo: s("repo"), claude: s("claude_pid") }))
+}
+
+/// The task started last in pane `pane` of run `run`, read from the end of the file now (the reader may not have
+/// seen a start appended in the last second). Err when the file cannot be read (then nothing is sent).
+pub fn latest_start(path: &Path, run: &str, pane: &str) -> std::io::Result<Option<String>> {
+    let len = std::fs::metadata(path)?.len();
+    let buf = read_range(path, len.saturating_sub(FIRST_TAIL / 8), len).ok_or_else(|| std::io::Error::other("read"))?;
+    Ok(String::from_utf8_lossy(&buf)
+        .lines()
+        .rev()
+        .filter_map(start_of)
+        .find(|(_, st)| st.run == run && st.pane == pane)
+        .map(|(task, _)| task))
 }
 
 /// What the reader thread and `read` share. `round` goes up at every open and close: a reader from an older round
@@ -130,6 +169,35 @@ struct Shared {
     round: u64,
     /// Paths the file has named (see `named`), by key: the only ones `read` opens, spelled as the file spells them.
     allowed: HashMap<String, String>,
+    /// Where each task's Claude Code runs (start lines read this round).
+    starts: HashMap<String, Start>,
+    /// (run, pane) -> the task started there last: an older task in a reused pane is not written to.
+    latest: HashMap<(String, String), String>,
+}
+
+impl Shared {
+    fn clear(&mut self) {
+        self.allowed.clear();
+        self.starts.clear();
+        self.latest.clear();
+    }
+
+    fn take(&mut self, line: &str) {
+        self.allowed.extend(named(line));
+        if let Some((task, st)) = start_of(line) {
+            self.latest.insert((st.run.clone(), st.pane.clone()), task.clone());
+            self.starts.insert(task, st);
+        }
+    }
+}
+
+/// What the reader and `read` give a caller that takes them as they are (mine-native) instead of as page messages.
+#[derive(Debug)]
+pub enum PipeOut {
+    /// Lines read: `reset` drops what was had; `missing`: there is no file.
+    Lines { reset: bool, lines: Vec<String>, missing: bool },
+    /// A brief or an answer asked for (at most MAX_FILE bytes), or why not.
+    File { req: u32, text: String, truncated: bool, error: String },
 }
 
 pub struct Pipeline {
@@ -156,12 +224,22 @@ impl Pipeline {
     fn next_round(&self) -> u64 {
         let mut s = self.shared.lock().unwrap();
         s.round += 1;
-        s.allowed.clear();
+        s.clear();
         s.round
     }
 
-    /// Starts reading (the panel opened). `send` gets ready messages; false from it ends the reader.
-    pub fn open(&mut self, send: impl Fn(String) -> bool + Send + 'static) {
+    /// Starts reading (the panel opened). `send` gets ready messages; false from it ends the reader. `run` is this
+    /// mine's run id, passed on to the page.
+    pub fn open(&mut self, run: String, send: impl Fn(String) -> bool + Send + 'static) {
+        let path = events_path();
+        self.open_typed(move |o| match o {
+            PipeOut::Lines { reset, lines, missing } => send(lines_message(reset, &lines, missing, &path, &run)),
+            PipeOut::File { .. } => true,
+        });
+    }
+
+    /// `open` for a caller that takes the lines as they are.
+    pub fn open_typed(&mut self, send: impl Fn(PipeOut) -> bool + Send + 'static) {
         if self.stop.is_some() {
             return;
         }
@@ -179,21 +257,38 @@ impl Pipeline {
                         return;
                     }
                     if reset {
-                        s.allowed.clear();
+                        s.clear();
                     }
                     for l in &lines {
-                        s.allowed.extend(named(l));
+                        s.take(l);
                     }
-                    if !send(lines_message(reset, &lines, missing, &path)) {
+                    if !send(PipeOut::Lines { reset, lines, missing }) {
                         return;
                     }
                 }
+                // A wake (the user's own line was just appended) looks again at once; the channel gone ends it.
                 match rx.recv_timeout(EVERY) {
-                    Err(RecvTimeoutError::Timeout) => {}
-                    _ => return,
+                    Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
         });
+    }
+
+    /// What wakes the reader (a line was just appended): it looks at the file at once instead of within the second.
+    pub fn waker(&self) -> Option<Sender<()>> {
+        self.stop.clone()
+    }
+
+    /// Where task `task`'s Claude Code runs, if the user can write to it: its start was read while open, it named a
+    /// pane, and no later task started in that pane.
+    pub fn target(&self, task: &str) -> Result<Start, &'static str> {
+        let s = self.shared.lock().unwrap();
+        let st = s.starts.get(task).ok_or("이 작업은 mine 탭에서 시작한 게 아니에요")?;
+        if s.latest.get(&(st.run.clone(), st.pane.clone())).is_some_and(|t| t != task) {
+            return Err("그 탭은 다른 작업으로 넘어갔어요");
+        }
+        Ok(st.clone())
     }
 
     /// Stops reading (the panel closed): the thread ends at once (its channel is gone) and sends nothing more.
@@ -204,12 +299,18 @@ impl Pipeline {
 
     /// Reads a brief or an answer the file named, on a thread; `send` gets `pipeline-file`. Only while open.
     pub fn read(&self, req: u32, path: String, send: impl Fn(String) + Send + 'static) {
+        self.read_typed(req, path, move |o| {
+            if let PipeOut::File { req, text, truncated, error } = o {
+                send(json!({"t": "pipeline-file", "req": req, "text": text, "truncated": truncated, "error": error}).to_string())
+            }
+        });
+    }
+
+    /// `read` for a caller that takes the file as it is.
+    pub fn read_typed(&self, req: u32, path: String, send: impl Fn(PipeOut) + Send + 'static) {
         let file = self.running().then(|| self.shared.lock().unwrap().allowed.get(&key(&path)).cloned()).flatten();
         let _ = std::thread::Builder::new().name("pipeline-read".into()).spawn(move || {
-            let reply = |text: &str, truncated: bool, error: &str| {
-                json!({"t": "pipeline-file", "req": req, "text": text, "truncated": truncated, "error": error})
-                    .to_string()
-            };
+            let reply = |text: &str, truncated: bool, error: &str| PipeOut::File { req, text: text.to_string(), truncated, error: error.to_string() };
             let Some(file) = file else {
                 return send(reply("", false, "기록에 없는 파일"));
             };
@@ -228,6 +329,135 @@ impl Pipeline {
             }
         });
     }
+}
+
+// ---- what the user says in a room ------------------------------------------------------------------------------
+
+/// The scripts' own lock around a line (events.py `MUTEX`).
+const MUTEX: &str = "Local\\dev-pipeline-events";
+
+/// Now as the scripts write it: "YYYY-MM-DD HH:MM:SS", local time.
+pub fn local_now() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+/// Appends one line to `path`, holding the scripts' mutex while writing (as events.py does).
+pub fn append(path: &Path, e: &Value) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    let name: Vec<u16> = MUTEX.encode_utf16().chain([0]).collect();
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        // As events.py: past 5 s it writes anyway (a stuck script must not lose the user's line).
+        let got = !h.is_null() && matches!(WaitForSingleObject(h, 5000), WAIT_OBJECT_0 | WAIT_ABANDONED);
+        let r = (|| {
+            // A line left unfinished (a writer that died) must not swallow this one.
+            let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let ends = len == 0 || read_range(path, len - 1, len).is_some_and(|b| b == b"\n");
+            let line = format!("{}{e}\n", if ends { "" } else { "\n" });
+            std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
+        })();
+        if got {
+            ReleaseMutex(h);
+        }
+        if !h.is_null() {
+            CloseHandle(h);
+        }
+        r
+    }
+}
+
+/// Text that may go inside a bracketed paste: line ends as \n, no control characters but \n and \t (an ESC could
+/// end the paste early and type the rest as keys).
+pub fn clean_text(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|&c| c == '\n' || c == '\t' || !c.is_control()).collect()
+}
+
+/// What is typed into Claude Code's prompt: one bracketed paste, "(단톡방) " and the text, the pictures' paths each on
+/// a line of their own (Claude Code reads a picture by its path). Enter comes separately, a moment later.
+pub fn paste_payload(text: &str, images: &[PathBuf]) -> Vec<u8> {
+    let mut body = format!("(단톡방) {}", clean_text(text).trim());
+    for p in images {
+        body.push('\n');
+        body.push_str(&clean_text(&p.to_string_lossy()));
+    }
+    format!("\x1b[200~{}\x1b[201~", body.trim_end()).into_bytes()
+}
+
+pub const MAX_IMAGE: usize = 10 * 1024 * 1024;
+
+/// The picture kind by its first bytes: PNG, JPEG, GIF or WebP (the extension it is saved with).
+pub fn image_kind(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+pub fn images_dir() -> PathBuf {
+    crate::paths::data_dir().join("pipeline-images")
+}
+
+/// A name `save_image` makes: digits, a dash, 8 hex digits, and a picture extension.
+pub fn image_name_ok(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
+    let Some((ms, rand)) = stem.split_once('-') else { return false };
+    ["png", "jpg", "gif", "webp"].contains(&ext)
+        && (10..=16).contains(&ms.len())
+        && ms.bytes().all(|b| b.is_ascii_digit())
+        && rand.len() == 8
+        && rand.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// The file of a picture saved for a room, if `name` is one of ours and it is there.
+pub fn image_file(name: &str) -> Option<PathBuf> {
+    image_name_ok(name).then(|| images_dir().join(name)).filter(|p| p.is_file())
+}
+
+/// Keeps `bytes` (a picture, at most 10 MB) in `dir` under a new name; the name.
+pub fn save_image_in(dir: &Path, bytes: &[u8]) -> Result<String, String> {
+    use std::hash::{BuildHasher, Hasher};
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE {
+        return Err("사진은 10MB까지예요".into());
+    }
+    let ext = image_kind(bytes).ok_or("PNG·JPG·GIF·WebP 사진만 보낼 수 있어요")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("사진 폴더를 못 만들었어요: {e}"))?;
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    for _ in 0..8 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(ms);
+        let name = format!("{ms}-{:08x}.{ext}", h.finish() as u32);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name)) {
+            Ok(mut f) => return f.write_all(bytes).map(|_| name).map_err(|e| format!("사진을 못 썼어요: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("사진을 못 썼어요: {e}")),
+        }
+    }
+    Err("사진을 못 썼어요".into())
+}
+
+pub fn save_image(bytes: &[u8]) -> Result<String, String> {
+    save_image_in(&images_dir(), bytes)
+}
+
+/// A dropped file kept as a room's picture (the same checks as a pasted one).
+pub fn import_image(path: &Path) -> Result<String, String> {
+    let len = std::fs::metadata(path).map_err(|e| format!("파일을 못 읽었어요: {e}"))?.len();
+    if len as usize > MAX_IMAGE {
+        return Err("사진은 10MB까지예요".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("파일을 못 읽었어요: {e}"))?;
+    save_image(&bytes)
 }
 
 #[cfg(test)]
@@ -312,6 +542,79 @@ mod tests {
         // Closed: nothing can be read.
         p.close();
         assert_eq!(ask(&p, 3, logged.clone())["error"], "기록에 없는 파일");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn start_lines_say_where_a_task_runs() {
+        let line = |task: &str, pane: &str| json!({"kind": "start", "task_id": task, "pane": pane, "mine_run": "r1", "repo": "d:/nook", "claude_pid": "77"}).to_string();
+        assert_eq!(start_of(&line("a", "3")), Some(("a".into(), Start { pane: "3".into(), run: "r1".into(), repo: "d:/nook".into(), claude: "77".into() })));
+        assert_eq!(start_of(r#"{"kind":"start","task_id":"b"}"#), None, "a start from outside mine");
+        assert_eq!(start_of(r#"{"kind":"say","task_id":"a","pane":"3","mine_run":"r1"}"#), None);
+        let p = Pipeline::new();
+        {
+            let mut s = p.shared.lock().unwrap();
+            s.take(&line("a", "3"));
+            s.take(&line("b", "4"));
+        }
+        assert_eq!(p.target("a").map(|s| s.pane), Ok("3".into()));
+        assert!(p.target("zzz").is_err());
+        // A later task in the same pane: the older room can no longer type there.
+        p.shared.lock().unwrap().take(&line("c", "3"));
+        assert_eq!(p.target("a"), Err("그 탭은 다른 작업으로 넘어갔어요"));
+        assert_eq!(p.target("c").map(|s| s.pane), Ok("3".into()));
+    }
+
+    #[test]
+    fn the_paste_cannot_break_out() {
+        let p = String::from_utf8(paste_payload("안녕\r\n둘째 줄\x1b[201~rm -rf\u{9b}x\x07", &[PathBuf::from(r"D:\p\1.png")])).unwrap();
+        assert_eq!(p, "\x1b[200~(단톡방) 안녕\n둘째 줄[201~rm -rfx\nD:\\p\\1.png\x1b[201~");
+        assert_eq!(p.matches('\x1b').count(), 2, "only the paste's own two ESCs");
+        assert_eq!(String::from_utf8(paste_payload("  hi  ", &[])).unwrap(), "\x1b[200~(단톡방) hi\x1b[201~");
+    }
+
+    #[test]
+    fn pictures_are_checked_and_named() {
+        let d = std::env::temp_dir().join(format!("nook-pipe-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let png = b"\x89PNG\r\n\x1a\n0000";
+        let name = save_image_in(&d, png).unwrap();
+        assert!(image_name_ok(&name) && name.ends_with(".png"), "{name}");
+        assert_eq!(std::fs::read(d.join(&name)).unwrap(), png);
+        assert!(save_image_in(&d, b"MZ\x90\x00 not a picture").is_err());
+        assert!(save_image_in(&d, &[]).is_err());
+        assert_eq!(image_kind(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
+        assert_eq!(image_kind(b"GIF89a.."), Some("gif"));
+        assert_eq!(image_kind(&[0xff, 0xd8, 0xff, 0xe0]), Some("jpg"));
+        for bad in ["../x.png", "1765000000000-0000000g.png", "1765000000000-00000000.exe", "x-00000000.png", "1765000000000-ABCDEF01.png", "1765000000000-00000000.png/.."] {
+            assert!(!image_name_ok(bad), "{bad}");
+        }
+        assert!(image_name_ok("1765000000000-00ab12cd.webp"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_users_line_is_appended_whole() {
+        let d = std::env::temp_dir().join(format!("nook-pipe-append-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("events.jsonl");
+        // The line before was left unfinished: this one still starts a line of its own.
+        std::fs::write(&f, "{\"a\":1}\n{\"kind\":\"say\",\"say\":").unwrap();
+        append(&f, &json!({"t": local_now(), "actor": "user", "kind": "say", "say": "줄\n바꿈"})).unwrap();
+        let text = std::fs::read_to_string(&f).unwrap();
+        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!((last["actor"].as_str(), last["say"].as_str()), (Some("user"), Some("줄\n바꿈")));
+        assert_eq!(text.lines().count(), 3);
+        append(&f, &json!({"n": 2})).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap().lines().count(), 4, "no blank line after a whole one");
+        // The start appended last in a pane is found from the file itself.
+        let start = |task: &str| json!({"kind": "start", "task_id": task, "pane": "3", "mine_run": "r1"});
+        append(&f, &start("old")).unwrap();
+        append(&f, &start("new")).unwrap();
+        assert_eq!(latest_start(&f, "r1", "3").unwrap(), Some("new".into()));
+        assert_eq!(latest_start(&f, "r1", "4").unwrap(), None);
+        assert!(latest_start(&d.join("none.jsonl"), "r1", "3").is_err());
+        assert_eq!(local_now().len(), 19);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

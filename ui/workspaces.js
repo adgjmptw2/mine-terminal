@@ -34,42 +34,17 @@ function snapshot() {
     activeWsId: S.activeWs,
     workspaces: S.workspaces.map((ws) => ({
       ...ws,
-      activeTabId: ws.activeTab != null ? `t-${ws.activeTab}` : null,
-      tabs: wsTabs(ws.id).map((t) => ({ id: `t-${t.id}`, customTitle: t.customTitle, root: t.root, focus: t.focus })),
+      activeTabId: null,
+      // Tabs are not kept: mine starts on the home screen with none (user 12/13: after closing with X, only home).
+      tabs: [],
     })),
   };
-  const out = M.serialize(state, (id) => {
-    const p = S.panes.get(id);
-    return { kind: (p && p.kind) || "shell", title: p && p.title };
-  });
-  // Workspaces not opened yet this run keep what was saved.
-  out.workspaces.forEach((w, i) => {
-    const pending = S.workspaces[i].pending;
-    if (pending) {
-      w.tabs = pending.tabs.map(M.toFileTab);
-      w.active_tab_id = pending.activeTabId;
-    }
-  });
-  return out;
-}
-
-/** Open the saved tabs of a workspace that was not visited yet this run. */
-function openPending(ws) {
-  const pending = ws.pending;
-  ws.pending = null;
-  if (!pending) return;
-  let active = null;
-  for (const saved of pending.tabs) {
-    const tab = P.restoreTab(ws.id, saved);
-    if (saved.id === pending.activeTabId) active = tab;
-  }
-  ws.activeTab = (active || wsTabs(ws.id)[0] || {}).id ?? null;
+  return M.serialize(state, () => ({ kind: "shell", title: null }));
 }
 
 export function switchWs(id) {
   const ws = wsById(id);
   if (!ws) return;
-  if (ws.pending) openPending(ws);
   S.activeWs = id;
   const tabs = wsTabs(id);
   const target = tabs.find((t) => t.id === ws.activeTab) || tabs[0];
@@ -92,7 +67,6 @@ function addFolder(path) {
   }
   const ws = M.newWorkspace(path, new Set(S.workspaces.map((w) => w.id)), S.workspaces.length);
   ws.activeTab = null;
-  ws.pending = null;
   ws.accounts = startingAccounts();
   S.workspaces.push(ws);
   S.activeWs = ws.id;
@@ -202,12 +176,20 @@ export function resetWorkspaces() {
   return initWorkspaces(true);
 }
 
-/** Bring back the saved state (or start with one workspace for the start folder) and open the active one. */
+/** Bring back the saved workspaces, sidebar and accounts (or start with one workspace for the start folder), with no
+ *  tabs: the home screen. */
 /** A new tab of `kind` in the active workspace, or (Shift) a split of the focused pane; `only`: accounts for it. */
 const launch = (kind, split, only) => (split && S.activeTab ? P.splitFocused("row", kind, only) : P.newTab(kind, only));
 
 export function initWorkspaces(fresh = false) {
-  const saved = persist() && !fresh ? M.load(NOOK.workspaces) : null;
+  // An older file's tabs are dropped before loading: they are not opened, and a broken one must not cost the
+  // workspaces (Astra 12/13: a bad split ratio threw and reset everything).
+  const raw = NOOK.workspaces;
+  const noTabs =
+    raw && typeof raw === "object" && Array.isArray(raw.workspaces)
+      ? { ...raw, workspaces: raw.workspaces.map((w) => (w && typeof w === "object" ? { ...w, tabs: [], active_tab_id: null } : w)) }
+      : raw;
+  const saved = persist() && !fresh ? M.load(noTabs) : null;
   const state = saved || M.firstRun(NOOK.startDir || "C:\\");
   S.sidebarExpanded = state.sidebarExpanded;
   S.workspaces = state.workspaces.map((w) => ({
@@ -217,8 +199,8 @@ export function initWorkspaces(fresh = false) {
     color: w.color,
     // Saved before accounts were per workspace: the last pick, fixed now so a pick elsewhere does not move it.
     accounts: w.accounts || startingAccounts(),
+    // Tabs saved by an older mine are not opened again: every start is on the home screen.
     activeTab: null,
-    pending: w.tabs.length ? { tabs: w.tabs, activeTabId: w.activeTabId } : null,
   }));
   S.activeWs = state.activeWsId;
   S.hooks.changed = () => {
@@ -252,16 +234,10 @@ export function initWorkspaces(fresh = false) {
       if (!document.querySelector(".modal-back, .menu") && !typingField(document.activeElement)) focusedPane() && focusedPane().focus();
     },
   });
-  const ws = wsById(S.activeWs);
-  openPending(ws);
-  const tabs = wsTabs(ws.id);
-  const target = tabs.find((t) => t.id === ws.activeTab) || tabs[0];
-  // nook opens on the home screen; saved tabs are back in the strip, one click away (tests start in a tab).
+  // mine opens on the home screen with no tabs (user 12/13); tests start in a new tab.
   if (!NOOK.smoke) {
     P.showEmpty();
     return null;
   }
-  if (!target) return P.newTab();
-  P.activateTab(target);
-  return focusedPane();
+  return P.newTab();
 }

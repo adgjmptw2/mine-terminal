@@ -130,3 +130,72 @@ pub fn unmark(w: HWND) {
     let prop = wide(PROP);
     unsafe { RemovePropW(w, prop.as_ptr()) };
 }
+
+/// Whether window `w` (a handle as a number, 0 for none) is minimized; any thread may ask (mine-native's background
+/// readers skip their runs then).
+pub fn is_minimized(w: isize) -> bool {
+    w != 0 && unsafe { IsIconic(w as HWND) } != 0
+}
+
+/// Window `w` (a handle as a number) as it shows, BGRA top-down with its size, or None: PrintWindow with full content
+/// (mine-native's screenshot smokes, like scripts\\shot.ps1). Call it off the window's own thread: Windows asks that
+/// thread to draw.
+pub fn capture(w: isize) -> Option<(u32, u32, Vec<u8>)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    let hwnd = w as HWND;
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return None;
+        }
+        let (width, height) = ((r.right - r.left).max(0), (r.bottom - r.top).max(0));
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let screen = GetDC(std::ptr::null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, width, height);
+        let old = SelectObject(dc, bmp as _);
+        if screen.is_null() || dc.is_null() || bmp.is_null() || old.is_null() {
+            if !old.is_null() {
+                SelectObject(dc, old);
+            }
+            if !bmp.is_null() {
+                DeleteObject(bmp as _);
+            }
+            if !dc.is_null() {
+                DeleteDC(dc);
+            }
+            if !screen.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen);
+            }
+            return None;
+        }
+        let ok = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT) != 0;
+        // The bitmap is read only once it is no longer selected into the DC (GetDIBits' rule).
+        SelectObject(dc, old);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let mut px = vec![0u8; (width * height * 4) as usize];
+        let rows = if ok { GetDIBits(dc, bmp, 0, height as u32, px.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS) } else { 0 };
+        DeleteObject(bmp as _);
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        (rows == height).then_some((width as u32, height as u32, px))
+    }
+}

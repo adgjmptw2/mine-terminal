@@ -37,11 +37,16 @@ toml_edit = "0.25"
 version = "0.61"
 features = [
     "Win32_Foundation",
+    # A window as a picture (mine-native's screenshot smokes: GDI and PrintWindow, which lives under Xps).
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    # Toolhelp: whose child a process is (a pipeline room writes only to a Claude Code run straight from its tab).
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
@@ -52,6 +57,11 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    # ChooseColor: the theme's own colour (mine-native; mine's page uses the browser's picker, the same dialog).
+    "Win32_UI_Controls_Dialogs",
+    # A text box letting go of a syllable tells the IME to drop it (mine-native).
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
 

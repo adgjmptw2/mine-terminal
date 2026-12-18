@@ -52,6 +52,8 @@ pub enum UserEvent {
     RandomWallpaper(u64, Result<(PathBuf, String), String>),
     /// A ready message from the pipeline panel's reader.
     Pipeline(String),
+    /// Enter for pane `id`, a moment after a room's message was pasted into it.
+    PipelineEnter(u32),
 }
 
 #[derive(Default)]
@@ -105,12 +107,21 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     ptys: HashMap<u32, Pty>,
     shell: shell::Shell,
+    /// PowerShell run at the start of each tab before accounts::SHELL_SETUP (test runs: no history file).
+    shell_setup: String,
     /// Last restored (not maximized, not minimized) placement, saved on exit.
     normal: Option<Placement>,
     start_maximized: bool,
     shown: bool,
     smoke_out: Option<PathBuf>,
     smoke: bool,
+    /// This run's id (MINE_RUN in every pane): `jev.py start` records it with MINE_PANE, so a room is only typed into
+    /// a pane of the run it was started in (pane ids start again at 1 every run).
+    run_id: String,
+    /// The last files dropped on the window: the only paths the pipeline panel may take as pictures.
+    recent_drops: Vec<PathBuf>,
+    /// Panes a room's message was pasted into whose Enter has not been typed yet.
+    enter_pending: std::collections::HashSet<u32>,
     started: Instant,
     config: config::Config,
     /// When the page was last asked whether the window may close; a second request soon after closes anyway
@@ -232,7 +243,8 @@ pub fn run(opts: Options) -> ! {
                 match assets::get(&path) {
                     Some(body) => Response::builder()
                         .header(CONTENT_TYPE, assets::content_type(&path))
-                        .header("Cache-Control", "no-store")
+                        // A room's picture never changes under its name: kept, so a redraw does not load it again.
+                        .header("Cache-Control", if path.starts_with("/pipeline-images/") { "private, max-age=31536000, immutable" } else { "no-store" })
                         .body(body)
                         .unwrap(),
                     None => Response::builder().status(404).body(Cow::Borrowed(&b"not found"[..])).unwrap(),
@@ -283,7 +295,9 @@ pub fn run(opts: Options) -> ! {
     // Waited for on exit, so a restart (or the next test run) finds the folder free.
     let browser = BrowserProcess::of(&webview);
 
-    let mut shell = shell::default_shell();
+    let shell = shell::default_shell();
+    // Run at the start of each PowerShell tab, before accounts::SHELL_SETUP (test runs only).
+    let mut shell_setup = String::new();
     if opts.smoke.is_some() && shell::is_powershell(&shell.program) {
         // Test runs type commands; keep them out of the user's PSReadLine history file.
         let mut setup = String::from("Set-PSReadLineOption -HistorySaveStyle SaveNothing");
@@ -298,7 +312,7 @@ pub fn run(opts: Options) -> ! {
         if let Some(script) = paths::env("NOOK_SMOKE_SETUP") {
             setup.push_str(&format!("; . '{}'", script.to_string_lossy().replace('\'', "''")));
         }
-        shell.args.extend(["-NoExit".to_string(), "-Command".to_string(), setup]);
+        shell_setup = setup;
     }
     let proxy_for_procmon = proxy.clone();
     let proxy_for_branches = proxy.clone();
@@ -309,10 +323,14 @@ pub fn run(opts: Options) -> ! {
         proxy,
         ptys: HashMap::new(),
         shell,
+        shell_setup,
         start_maximized,
         shown: false,
         smoke_out: opts.smoke_out,
         smoke: opts.smoke.is_some(),
+        run_id: format!("{}-{}", std::process::id(), now_ms()),
+        recent_drops: Vec::new(),
+        enter_pending: Default::default(),
         started: Instant::now(),
         config: settings.config,
         close_asked: None,
@@ -375,7 +393,10 @@ pub fn run(opts: Options) -> ! {
             Event::UserEvent(UserEvent::Ipc(s)) => app.on_ipc(&s, control_flow),
             Event::UserEvent(UserEvent::Pty(id, ev)) => app.on_pty(id, ev, control_flow),
             Event::UserEvent(UserEvent::ConfigChanged) => app.reload_config(),
-            Event::UserEvent(UserEvent::Drop(paths, (x, y))) => app.post(&ipc::dropped(&paths, x, y)),
+            Event::UserEvent(UserEvent::Drop(paths, (x, y))) => {
+                app.post(&ipc::dropped(&paths, x, y));
+                app.recent_drops = paths;
+            }
             Event::UserEvent(UserEvent::Usage(list)) => app.post(&ipc::usage(&list)),
             Event::UserEvent(UserEvent::PaneStats(msg)) => app.post(&msg),
             Event::UserEvent(UserEvent::Reveal) if !app.shown => {
@@ -398,6 +419,14 @@ pub fn run(opts: Options) -> ! {
             }
             Event::UserEvent(UserEvent::RandomWallpaper(generation, got)) => app.random_wallpaper_done(generation, got),
             Event::UserEvent(UserEvent::Pipeline(m)) => app.post(&m),
+            Event::UserEvent(UserEvent::PipelineEnter(id)) => {
+                app.enter_pending.remove(&id);
+                if let Some(p) = app.ptys.get(&id)
+                    && !p.write(b"\r".to_vec())
+                {
+                    app.post(&ipc::notice("단톡방 메시지를 넣었지만 Enter를 못 쳤어요. 그 탭에서 Enter를 눌러 주세요", "warn"));
+                }
+            }
             Event::UserEvent(UserEvent::ResetUsed(v)) => {
                 app.resetting.store(false, Ordering::Release);
                 app.post(&ipc::reset_used(&v));
@@ -524,8 +553,8 @@ impl App {
         };
         match msg {
             In::Ready => self.show(),
-            In::Spawn { id, cols, rows, cwd, kind, accounts } => {
-                self.spawn(id, cols, rows, cwd.as_deref(), kind, accounts.unwrap_or_default())
+            In::Spawn { id, cols, rows, cwd, kind, ws, accounts } => {
+                self.spawn(id, cols, rows, cwd.as_deref(), kind, ws.as_deref(), accounts.unwrap_or_default())
             }
             In::CloseCancelled => self.close_asked = None,
             In::SaveTheme { mut theme } => {
@@ -569,7 +598,41 @@ impl App {
             In::ChatClose => self.chats.close(),
             In::PipelineOpen => {
                 let proxy = self.proxy.clone();
-                self.pipeline.open(move |m| proxy.send_event(UserEvent::Pipeline(m)).is_ok());
+                self.pipeline.open(self.run_id.clone(), move |m| proxy.send_event(UserEvent::Pipeline(m)).is_ok());
+            }
+            In::PipelineSend { req, task, text, images } => {
+                let error = self.pipeline_send(&task, &text, &images).err().unwrap_or_default();
+                if !error.is_empty() {
+                    log(&format!("pipeline send to {task}: {error}"));
+                }
+                self.post(&ipc::pipeline_sent(req, &error));
+            }
+            In::PipelineImage { req, data } => {
+                let proxy = self.proxy.clone();
+                // base64 of 10 MB is under 14 MB; more is not a picture we keep.
+                let bytes = (data.len() <= 14 * 1024 * 1024).then(|| ipc::decode_b64(&data)).flatten();
+                std::thread::spawn(move || {
+                    let r = bytes.ok_or_else(|| "사진을 읽지 못했어요".to_string()).and_then(|b| crate::pipeline::save_image(&b));
+                    let _ = proxy.send_event(UserEvent::Pipeline(ipc::pipeline_image(req, &r)));
+                });
+            }
+            In::PipelineDiscardImage { name } => {
+                // Only a name save_image made, in its own folder (never sent: a sent one stays with the log).
+                if crate::pipeline::image_name_ok(&name)
+                    && let Err(e) = std::fs::remove_file(crate::pipeline::images_dir().join(&name))
+                {
+                    log(&format!("pipeline picture {name} not removed: {e}"));
+                }
+            }
+            In::PipelineImportImage { req, path } => {
+                let proxy = self.proxy.clone();
+                let path = PathBuf::from(path);
+                // Only a file the user just dropped on the window, never a path the page made up.
+                let dropped = self.recent_drops.contains(&path);
+                std::thread::spawn(move || {
+                    let r = if dropped { crate::pipeline::import_image(&path) } else { Err("끌어다 놓은 파일이 아니에요".into()) };
+                    let _ = proxy.send_event(UserEvent::Pipeline(ipc::pipeline_image(req, &r)));
+                });
             }
             In::PipelineClose => self.pipeline.close(),
             In::PipelineRead { req, path } => {
@@ -683,20 +746,42 @@ impl App {
             In::Log { msg } => log(&msg),
             In::InputTrace { text } => save_input_trace(&text),
             In::Shot { name } => self.shot(&name),
-            In::OpenSettings => open_settings(self.hwnd()),
-            In::SelectAccount { vendor, name } => {
+            In::OpenSettings => open_settings(self.hwnd() as isize),
+            In::SelectAccount { vendor, name, ws } => {
                 if let Some(v) = Vendor::parse(&vendor) {
+                    // The workspace's open PowerShell tabs take it at their next claude/codex: its folder brought up to
+                    // date the way a new tab's is, then the workspace's file. If the file cannot be written, say so.
+                    let acc = self.accounts.lock().unwrap().iter().find(|a| a.vendor == v && a.name == name).cloned();
+                    if let (Some(ws), Some(acc)) = (ws.as_deref(), acc) {
+                        if !acc.is_default {
+                            let r = accounts::share::provision(acc.vendor, &acc.vendor.default_dir(), &acc.dir);
+                            if !r.errors.is_empty() {
+                                log(&format!("account {}: {}", acc.name, r.errors.join("; ")));
+                            }
+                        }
+                        if let Err(e) = accounts::write_live(&accounts::live_file(ws), &[&acc]) {
+                            log(&format!("live accounts for {ws}: {e}"));
+                            self.post(&ipc::notice("열린 탭에는 계정을 못 넘겼어요. 새 탭부터 바뀌어요", "warn"));
+                        }
+                    }
                     self.selected.set(v, Some(name));
                     accounts::save_selected(&self.selected);
                     self.reload_accounts();
                     self.post_accounts();
                 }
             }
-            In::AddAccount { vendor, name } => match Vendor::parse(&vendor)
+            In::AddAccount { vendor, name, ws } => match Vendor::parse(&vendor)
                 .ok_or("모르는 도구".to_string())
                 .and_then(|v| accounts::add(v, &name).map(|a| (v, a)))
             {
                 Ok((v, a)) => {
+                    // The workspace it was added from (not whichever is active when the answer arrives) follows it.
+                    if let Some(ws) = ws.as_deref()
+                        && let Err(e) = accounts::write_live(&accounts::live_file(ws), &[&a])
+                    {
+                        log(&format!("live accounts for {ws}: {e}"));
+                        self.post(&ipc::notice("열린 탭에는 계정을 못 넘겼어요. 새 탭부터 바뀌어요", "warn"));
+                    }
                     self.selected.set(v, Some(a.name.clone()));
                     accounts::save_selected(&self.selected);
                     self.reload_accounts();
@@ -841,7 +926,7 @@ impl App {
 
     /// The settings in force, to undo what the page showed for a save that was refused.
     fn post_current_config(&self) {
-        self.post(&ipc::config(&config::Loaded { config: self.config.clone(), warnings: Vec::new() }));
+        self.post(&ipc::config(&config::Loaded { config: self.config.clone(), warnings: Vec::new(), fresh: true }));
     }
 
     fn show(&mut self) {
@@ -865,6 +950,7 @@ impl App {
 
     /// `ws_accounts`: the pane's workspace's accounts by name; a tool left out (or a name no longer listed) falls back
     /// to the last pick, then the default account.
+    #[allow(clippy::too_many_arguments)] // the spawn message's fields, one each
     fn spawn(
         &mut self,
         id: u32,
@@ -872,6 +958,7 @@ impl App {
         rows: u16,
         cwd: Option<&str>,
         kind: crate::agents::Kind,
+        ws: Option<&str>,
         ws_accounts: Selected,
     ) {
         if self.ptys.contains_key(&id) {
@@ -880,9 +967,42 @@ impl App {
         let chosen = self.chosen_accounts(&ws_accounts);
         let chosen: Vec<&Account> = chosen.iter().collect();
         let cwd = cwd.and_then(crate::workspaces::usable_dir).or_else(|| self.start_dir());
+        // A MINE_ACCOUNTS inherited from another mine (started from one of its tabs) must not point here.
+        let mut env = with_settings_var(
+            accounts::launch_env(std::env::vars(), &chosen)
+                .into_iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case(accounts::LIVE_VAR))
+                .collect(),
+        );
+        // Which pane of which run this is: `jev.py start` records both, so the task's pipeline room can type here.
+        env.push(("MINE_PANE".to_string(), id.to_string()));
+        env.push(("MINE_RUN".to_string(), self.run_id.clone()));
+        // A PowerShell tab of a workspace follows that workspace's later picks (accounts::SHELL_SETUP), unless the
+        // shell is set up to run something of its own.
+        let mut follows = kind == crate::agents::Kind::Shell
+            && ws.is_some()
+            && shell::is_powershell(&self.shell.program)
+            && !self.shell.args.iter().any(|a| ["-command", "-c", "-file", "-f", "-encodedcommand"].contains(&a.to_ascii_lowercase().as_str()));
         // An agent starts directly (no shell around it); one that cannot be found says so in its pane.
         let command_line = if kind == crate::agents::Kind::Shell {
-            self.shell.command_line()
+            let mut sh = self.shell.clone();
+            // A file that could not be brought up to date would hand the tab an old account at its first claude:
+            // then the tab keeps the one it starts with (as before), without following.
+            if let (true, Some(ws)) = (follows, ws)
+                && let Err(e) = accounts::write_live(&accounts::live_file(ws), &chosen)
+            {
+                log(&format!("live accounts for {ws}: {e}"));
+                follows = false;
+            }
+            if let (true, Some(ws)) = (follows, ws) {
+                let live = accounts::live_file(ws);
+                env.push((accounts::LIVE_VAR.to_string(), live.display().to_string()));
+                let setup = [self.shell_setup.as_str(), accounts::SHELL_SETUP].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("; ");
+                sh.args.extend(["-NoExit".to_string(), "-Command".to_string(), setup]);
+            } else if !self.shell_setup.is_empty() && shell::is_powershell(&sh.program) {
+                sh.args.extend(["-NoExit".to_string(), "-Command".to_string(), self.shell_setup.clone()]);
+            }
+            sh.command_line()
         } else {
             match crate::agents::command_line(kind) {
                 Ok(c) => c,
@@ -896,7 +1016,7 @@ impl App {
             kill_tree: kind != crate::agents::Kind::Shell,
             command_line,
             cwd: cwd.clone(),
-            env: Some(accounts::launch_env(std::env::vars(), &chosen)),
+            env: Some(env),
             cols,
             rows,
         };
@@ -918,6 +1038,7 @@ impl App {
                     cwd.as_deref(),
                     branch.as_deref(),
                     kind,
+                    follows,
                 ));
                 if let Some(dir) = cwd {
                     self.branches.add(id, dir, branch);
@@ -926,6 +1047,85 @@ impl App {
             }
             Err(e) => self.post(&ipc::spawn_failed(id, &e.to_string())),
         }
+    }
+
+    /// Types a room's message into the pane where that task's Claude Code runs, then logs it as the user's line.
+    /// Refused (nothing typed, nothing logged) unless the task was started in this run's pane, no later task started
+    /// there (read from the file now), and the very claude.exe that started it (its pid, recorded by jev.py) still
+    /// runs in that pane: not a Claude started there later, not a leftover one, never a plain shell (the text would run
+    /// as a command).
+    fn pipeline_send(&mut self, task: &str, text: &str, images: &[String]) -> Result<(), String> {
+        let text = text.trim();
+        if text.is_empty() && images.is_empty() {
+            return Err("보낼 내용이 없어요".into());
+        }
+        if text.chars().count() > 8000 || images.len() > 6 {
+            return Err("한 번에 글 8000자, 사진 6장까지예요".into());
+        }
+        let st = self.pipeline.target(task)?;
+        if st.run != self.run_id {
+            return Err("이 작업은 전에 켠 mine에서 시작했어요".into());
+        }
+        let path = crate::pipeline::events_path();
+        match crate::pipeline::latest_start(&path, &st.run, &st.pane) {
+            Err(_) => return Err("기록 파일을 못 읽어서 안 보냈어요".into()),
+            Ok(Some(t)) if t != task => return Err("그 탭은 다른 작업으로 넘어갔어요".into()),
+            Ok(_) => {}
+        }
+        let id: u32 = st.pane.parse().map_err(|_| "탭 번호가 이상해요".to_string())?;
+        if self.enter_pending.contains(&id) {
+            return Err("방금 보낸 게 아직 들어가는 중이에요".into());
+        }
+        let pty = self.ptys.get(&id).ok_or("그 작업의 탭이 닫혔어요")?;
+        let claude: u32 = st.claude.parse().map_err(|_| "이 작업을 시작한 Claude를 몰라요".to_string())?;
+        // Test runs have no Claude Code: they name the program that stands in for it.
+        let exe = if self.smoke { paths::env("NOOK_SMOKE_CLAUDE_EXE").map(|s| s.to_string_lossy().into_owned()) } else { None }
+            .unwrap_or_else(|| "claude.exe".into());
+        let in_pane = pty.job.as_ref().is_some_and(|j| j.pids().contains(&claude));
+        if !in_pane || !crate::procmon::image_name(claude).is_some_and(|n| n.eq_ignore_ascii_case(&exe)) {
+            return Err("이 작업을 하던 Claude가 그 탭에서 끝났어요".into());
+        }
+        // It must hold the tab's keyboard: the tab's own program, or started straight from the tab's shell (a Claude
+        // run in the background, under another process, does not read what is typed there).
+        if claude != pty.pid && crate::procmon::parent_pid(claude) != Some(pty.pid) {
+            return Err("그 탭의 Claude가 앞에서 돌고 있지 않아요".into());
+        }
+        let files = images
+            .iter()
+            .map(|n| crate::pipeline::image_file(n).ok_or_else(|| "사진 파일이 없어요".to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !pty.write(crate::pipeline::paste_payload(text, &files)) {
+            return Err("그 탭에 못 보냈어요".into());
+        }
+        // Enter on its own, once Claude Code has taken the paste (with it, a paste can swallow it); no second message
+        // goes to that pane until it has (two pastes would run together).
+        self.enter_pending.insert(id);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = proxy.send_event(UserEvent::PipelineEnter(id));
+        });
+        let line = json!({
+            "t": crate::pipeline::local_now(),
+            "task_id": task,
+            "repo": st.repo,
+            "actor": "user",
+            "kind": "say",
+            "say": crate::pipeline::clean_text(text),
+            "images": files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+        });
+        // Logged off the event loop (the scripts' lock may be held for a while), then the reader looks at once.
+        let (proxy, wake) = (self.proxy.clone(), self.pipeline.waker());
+        std::thread::spawn(move || {
+            if let Err(e) = crate::pipeline::append(&path, &line) {
+                log(&format!("pipeline log: {e}"));
+                let _ = proxy.send_event(UserEvent::Pipeline(ipc::notice("Claude에는 보냈지만 단톡방 기록에는 못 남겼어요", "warn")));
+            }
+            if let Some(w) = wake {
+                let _ = w.send(());
+            }
+        });
+        Ok(())
     }
 
     /// The visible panes whose shell runs in a job, for the CPU/memory sampler.
@@ -1034,7 +1234,7 @@ impl App {
         };
         let chosen = self.chosen_accounts(&ws_accounts);
         let chosen: Vec<&Account> = chosen.iter().collect();
-        let env = accounts::launch_env(std::env::vars(), &chosen);
+        let env = with_settings_var(accounts::launch_env(std::env::vars(), &chosen));
         let cwd = cwd.and_then(crate::workspaces::usable_dir).or_else(|| self.start_dir());
         let proxy = self.proxy.clone();
         match self.chats.start(c, cwd, env, resume, move |o| proxy.send_event(UserEvent::Chat(o)).is_ok()) {
@@ -1137,8 +1337,8 @@ fn placement_of(w: &Window) -> Option<Placement> {
     Some(Placement { x: pos.x, y: pos.y, width: size.width, height: size.height, maximized: false })
 }
 
-/// This process's kernel handle, GDI and USER object counts.
-fn own_counts() -> (u32, u32, u32) {
+/// This process's kernel handle, GDI and USER object counts (mine-native's churn smoke too).
+pub fn own_counts() -> (u32, u32, u32) {
     use windows_sys::Win32::System::Threading::{
         GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
     };
@@ -1215,9 +1415,11 @@ fn start_resets_thread(
                     return;
                 }
             }
-            // Until the next regular read; an ask in between counts once the last read is a minute old.
+            // Until the next regular read; an ask in between counts once the last read is a minute old. Minimized:
+            // a look each minute (a read due by then would wait zero and spin a core until the window is back).
             loop {
                 let due = last.map_or(Duration::ZERO, |t| EVERY.saturating_sub(t.elapsed()));
+                let due = if visible.load(Ordering::Acquire) { due } else { due.max(GAP) };
                 match rx.recv_timeout(due) {
                     Ok(()) if last.is_some_and(|t| t.elapsed() < GAP) => continue,
                     Ok(()) | Err(RecvTimeoutError::Timeout) => break,
@@ -1229,8 +1431,10 @@ fn start_resets_thread(
     tx
 }
 
-/// Opens settings.toml with whatever edits .toml files here, or Notepad if nothing does.
-fn open_settings(owner: HWND) {
+/// Opens settings.toml with whatever edits .toml files here, or Notepad if nothing does (also mine-native's gear).
+/// `owner`: the window handle as a number (a pointer would make a safe pub fn take one, clippy).
+pub fn open_settings(owner: isize) {
+    let owner = owner as HWND;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let file = config::path();
@@ -1285,8 +1489,8 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// `start_dir` from the settings (`~` = home) if it is a folder, otherwise the home folder.
-fn start_dir(config: &config::Config) -> Option<PathBuf> {
+/// `start_dir` from the settings (`~` = home) if it is a folder, otherwise the home folder (mine-native too).
+pub fn start_dir(config: &config::Config) -> Option<PathBuf> {
     let s = config.terminal.start_dir.trim();
     if !s.is_empty() {
         let p = accounts::expand(s);
@@ -1338,4 +1542,14 @@ pub fn log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{msg}");
     }
+}
+
+/// Where this mine's settings are (`MINE_SETTINGS`, replacing an inherited one): the dev-pipeline scripts run in its tabs
+/// read the [orchestration] section from there (dev-pipeline/orchestration.py). Not NOOK_HOME: a mine started from a
+/// tab must keep its own data folder.
+fn with_settings_var(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    // A mine started from another mine's tab must not hand that one's pane and run on (its rooms would type there).
+    env.retain(|(k, _)| !["MINE_SETTINGS", "MINE_PANE", "MINE_RUN"].iter().any(|v| k.eq_ignore_ascii_case(v)));
+    env.push(("MINE_SETTINGS".to_string(), config::path().display().to_string()));
+    env
 }

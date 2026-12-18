@@ -4,3 +4,8 @@
 {"t": "2026-12-10 09:30:00", "repo": "d:/nook", "actor": "astra", "kind": "review", "brief": "{DIR}\\brief.md", "answer": "{DIR}\\answer.md", "status": "ok", "sec": 185}
 {"t": "2026-12-10 09:31:00", "task_id": "a", "repo": "d:/nook", "actor": "jev", "kind": "next", "summary": {"decision": "done", "why": "테스트 통과, 남은 지적 없음", "round": 1, "tests": "pass", "confirmed": 0}}
 {"t": "2026-12-10 09:40:00", "repo": "d:/old", "actor": "carbon", "kind": "review", "status": "error", "summary": {"error": "quota"}}
+{"t": "{NOW}", "task_id": "g", "repo": "d:/nook", "actor": "jev", "kind": "start", "title": "Room", "say": "단톡방 시험", "summary": {"source": "rules", "answers": {"need_plan": true, "plan_depth": "high", "code_depth": "high", "review": "astra+neon"}}}
+{"t": "{NOW}", "task_id": "g", "repo": "d:/nook", "actor": "neon", "kind": "plan", "phase": "begin", "step_id": "s1", "brief": "{DIR}\\brief.md", "say": "이 계획 봐줘", "to": "neon"}
+{"t": "{NOW}", "task_id": "g", "repo": "d:/nook", "actor": "neon", "kind": "plan", "step_id": "s1", "brief": "{DIR}\\brief.md", "answer": "{DIR}\\answer.md", "status": "ok", "say": "3단계, 완료 기준 4개요", "tokens": 350000, "sec": 415}
+{"t": "{NOW}", "task_id": "g", "repo": "d:/nook", "actor": "claude", "kind": "say", "say": "pipeline.js 고치는 중, 테스트 84개 통과", "by": "deepseek"}
+{"t": "{NOW}", "task_id": "g", "repo": "d:/nook", "actor": "carbon", "kind": "review", "phase": "begin", "step_id": "s2", "brief": "{DIR}\\brief.md", "to": "carbon"}

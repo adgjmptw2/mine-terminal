@@ -3,7 +3,7 @@ import { NOOK } from "./ipc.js";
 import { compile } from "./keymap.js";
 
 export const S = {
-  config: NOOK.config || { terminal: {}, keys: {} },
+  config: NOOK.config || { terminal: {}, keys: {}, orchestration: {} },
   keymap: null,
   fontDelta: 0,
   tabs: [],
@@ -27,7 +27,7 @@ export const S = {
   wallpaperSource: null,
   /** A random picture is being fetched. */
   wallpaperFetching: false,
-  /** [{ id, name, path, color, activeTab (runtime tab id), pending (saved tabs not opened yet this run) }] */
+  /** [{ id, name, path, color, accounts, activeTab (runtime tab id) }] */
   workspaces: [],
   /** The last git branch reported for each workspace (kept when its tabs are closed). */
   wsBranch: new Map(),

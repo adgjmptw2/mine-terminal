@@ -11,6 +11,7 @@ pub mod dialog;
 pub mod geometry;
 pub mod git;
 pub mod icon;
+pub mod ime;
 pub mod instance;
 pub mod ipc;
 pub mod paths;

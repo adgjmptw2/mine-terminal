@@ -95,6 +95,9 @@ pub struct Pty {
     /// The job the shell and everything it starts run in (for the pane's CPU and memory); `None` if Windows
     /// would not start the shell in one.
     pub job: Option<Arc<crate::procmon::Job>>,
+    /// Its whole tree ends with it (an agent's pane), once.
+    kill_tree: bool,
+    ended_tree: std::sync::atomic::AtomicBool,
 }
 
 impl Pty {
@@ -146,6 +149,8 @@ impl Pty {
                         output,
                         pid: pi.dwProcessId,
                         job,
+                        kill_tree: spec.kill_tree,
+                        ended_tree: std::sync::atomic::AtomicBool::new(false),
                     })
                 }
                 Err(e) => {
@@ -205,6 +210,17 @@ impl Pty {
     pub fn shutdown(&self) {
         self.output.discard();
         self.close_console();
+        // An agent's pane: what is still running in its job a moment after the close signal is ended (a program that
+        // ignores it, or a helper outside the console, would otherwise live on while anything holds this Pty).
+        if self.kill_tree
+            && let Some(job) = self.job.clone()
+            && !self.ended_tree.swap(true, Ordering::AcqRel)
+        {
+            let _ = std::thread::Builder::new().name("pty-end-tree".into()).spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                job.terminate();
+            });
+        }
     }
 }
 

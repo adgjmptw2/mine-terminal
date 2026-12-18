@@ -3,7 +3,8 @@
 // at the right end of the tab strip (ring + %, a card with both windows on hover), and the usage-limit resets:
 // GPT's from Codex (count, use one), Claude's through its own /limit-reset in a new tab.
 import { NOOK, send } from "./ipc.js";
-import { S, esc, focusedPane, keyLabel, wsById, changed } from "./state.js";
+import { S, esc, focusedPane, keyLabel, wsById, wsTabs, changed } from "./state.js";
+import { paneIds } from "./layout.js";
 import { logo, characters, hasCharacter } from "./icons.js";
 import { confirmBox, promptBox, showMenu } from "./overlays.js";
 import { notice } from "./toasts.js";
@@ -57,20 +58,43 @@ export function selectAccount(vendor, name) {
   if (ws) ws.accounts = { ...(ws.accounts || startingAccounts()), [vendor]: name };
   // Rust's answer then carries no change (which accountsArrived would give to whatever workspace is active by then).
   S.accounts.selected = { ...(S.accounts.selected || {}), [vendor]: name };
-  send({ t: "select-account", vendor, name });
+  followPick(S.activeWs, vendor, name);
+  send({ t: "select-account", vendor, name, ws: S.activeWs });
   renderStatus();
   changed();
 }
 
-/** Rust's account list came: a pick made outside the menus (a new account, a test) goes to the active workspace. */
+/** Open PowerShell tabs of workspace `wsId` take a pick at their next claude/codex (user 12/11): they show it too. */
+function followPick(wsId, vendor, name) {
+  for (const t of wsTabs(wsId)) {
+    for (const id of paneIds(t.root)) {
+      const p = S.panes.get(id);
+      if (p && p.follows && p.accounts) {
+        p.accounts = { ...p.accounts, [vendor]: name };
+        if (S.hooks.paneHead) S.hooks.paneHead(p);
+      }
+    }
+  }
+}
+
+/** Adds an account from the workspace in front: Rust selects it and gives it to that workspace's open tabs. */
+export function sendAddAccount(vendor, name) {
+  S.addingFor = S.activeWs;
+  send({ t: "add-account", vendor, name, ws: S.activeWs });
+}
+
+/** Rust's account list came: a pick made outside the menus (a new account, a test) goes to the workspace it was made
+ *  in (the one an account was added from), else the active one. Nothing is sent back: Rust already has it. */
 export function accountsArrived(m) {
   const before = S.accounts.selected || {};
   S.accounts = m;
-  const ws = wsById(S.activeWs);
+  const ws = wsById(S.addingFor || S.activeWs);
+  S.addingFor = null;
   for (const v of ["claude", "codex"]) {
     const now = (m.selected || {})[v];
     if (ws && now && now !== before[v] && (!ws.accounts || ws.accounts[v] !== now)) {
       ws.accounts = { ...(ws.accounts || startingAccounts()), [v]: now };
+      followPick(ws.id, v, now);
       changed();
     }
   }
@@ -458,7 +482,7 @@ export function initStripUsage(actions) {
 async function addAccount(vendor, label) {
   const n = S.accounts.list.filter((a) => a.vendor === vendor).length + 1;
   const name = await promptBox(`${label} 계정 이름`, `${label} ${n}`, "추가");
-  if (name) send({ t: "add-account", vendor, name });
+  if (name) sendAddAccount(vendor, name);
   else focusedPane() && focusedPane().focus();
 }
 

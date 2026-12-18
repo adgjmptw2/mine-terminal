@@ -103,18 +103,20 @@ impl Server {
         writeln!(stdin, "{v}").and_then(|_| stdin.flush()).map_err(|_| "Codex가 응답하지 않습니다".to_string())
     }
 
-    /// The result of one request, or its error message.
+    /// The result of one request, or its error message. Each request gets the whole time limit of its own.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next;
         self.next += 1;
+        self.until = Instant::now() + LIMIT;
         self.send(&json!({"id": id, "method": method, "params": params}))?;
         loop {
             let left = self.until.saturating_duration_since(Instant::now());
             let v = self.lines.recv_timeout(left).map_err(|_| "Codex가 응답하지 않습니다".to_string())?;
-            if v.get("id").and_then(Value::as_i64) != Some(id) {
+            // The server's own requests and notifications carry a method (one may reuse a small id): not the answer.
+            if v.get("method").is_some() || v.get("id").and_then(Value::as_i64) != Some(id) {
                 continue;
             }
-            if let Some(e) = v.get("error") {
+            if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
                 let msg = e.get("message").and_then(Value::as_str).unwrap_or("알 수 없는 오류");
                 return Err(msg.to_string());
             }
@@ -183,15 +185,21 @@ pub fn read(account: &Account) -> Result<Read, String> {
 
 /// Uses one reset: "reset", "nothingToReset", "noCredit" or "alreadyRedeemed"; then reads again.
 pub fn consume(account: &Account) -> Result<(String, Option<Read>), String> {
+    consume_with(account, &new_key())
+}
+
+/// `consume` with the attempt's own key: an attempt whose answer never came is tried again with the same key, so
+/// the backend counts it once ("alreadyRedeemed") rather than using a second reset.
+pub fn consume_with(account: &Account, key: &str) -> Result<(String, Option<Read>), String> {
     let mut s = Server::start(account)?;
-    let r = s.call("account/rateLimitResetCredit/consume", json!({"idempotencyKey": idempotency_key()}))?;
+    let r = s.call("account/rateLimitResetCredit/consume", json!({"idempotencyKey": key}))?;
     let outcome = r.get("outcome").and_then(Value::as_str).unwrap_or("unknown").to_string();
     let after = s.call("account/rateLimits/read", Value::Null).ok().map(|v| parse_read(&v));
     Ok((outcome, after))
 }
 
 /// A random UUID (v4 form) for one reset attempt.
-fn idempotency_key() -> String {
+pub fn new_key() -> String {
     use std::hash::{BuildHasher, Hasher};
     let half = || {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -268,7 +276,7 @@ mod tests {
 
     #[test]
     fn keys_look_like_uuids_and_differ() {
-        let (a, b) = (idempotency_key(), idempotency_key());
+        let (a, b) = (new_key(), new_key());
         assert_ne!(a, b);
         assert_eq!(a.len(), 36);
         assert_eq!(&a[14..15], "4");

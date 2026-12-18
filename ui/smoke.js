@@ -235,6 +235,25 @@ async function readEcho(pane, cmd) {
   return last;
 }
 
+/** Like readEcho, for a command that may take seconds (PowerShell searching modules for a missing command): waits until
+ *  a line starting with `mark` appears after the command, then returns the last one. */
+async function readMarked(pane, cmd, mark, ms = 20000) {
+  const b = () => pane.term.buffer.active;
+  const lines = () => {
+    const out = [];
+    for (let y = 0; y <= b().baseY + b().cursorY; y++) {
+      const s = b().getLine(y)?.translateToString(true) || "";
+      if (s.startsWith(mark)) out.push(s);
+    }
+    return out;
+  };
+  const before = lines().length;
+  pane.send({ t: "input", id: pane.id, d: cmd + "\r" });
+  for (let t = 0; t < ms && lines().length <= before; t += 100) await sleep(100);
+  const all = lines();
+  return all.length > before ? all[all.length - 1] : "";
+}
+
 async function accountsScenario(first, api, send) {
   const problems = [];
   const check = (cond, what) => cond || problems.push(what);
@@ -256,8 +275,21 @@ async function accountsScenario(first, api, send) {
   check(/\\claude-smoke\]$/.test(inNew), `new tab CLAUDE_CONFIG_DIR: ${inNew}`);
   const inFirst = await readEcho(first, 'echo "[$env:CLAUDE_CONFIG_DIR]"');
   check(inFirst === "[]", `first tab CLAUDE_CONFIG_DIR: ${inFirst}`);
-  send({ t: "select-account", vendor: "claude", name: "default" });
+  // The first tab was open before the pick; its next claude/codex takes the pick (user 12/11): mine's command-lookup
+  // hook sets the variable from the workspace's file just before PowerShell looks the program up. Tried with a path
+  // that does not exist, so no real claude ever starts; claude stays the user's (no function of mine).
+  const viaHook = 'try { & "Z:\\mine-smoke\\claude.exe" } catch {}; echo "[hook $env:CLAUDE_CONFIG_DIR]"';
+  check((await readEcho(first, 'echo "[$($null -ne $ExecutionContext.InvokeCommand.PreCommandLookupAction)]"')) === "[True]", "mine's lookup hook is set");
+  const followed = await readMarked(first, viaHook, "[hook");
+  check(/\\claude-smoke\]$/.test(followed), `first tab follows the pick: ${followed}`);
+  check(first.follows === true, "the first tab is marked as following picks");
+  // Back to the default with the real picker, checked in the first tab before any other tab opens (Astra 12/12: a new
+  // tab's start would also write the file).
+  (await import("./statusbar.js")).selectAccount("claude", "default");
   await sleep(300);
+  const back = await readMarked(first, viaHook, "[hook");
+  check(back === "[hook ]", `first tab follows back to the default: ${back}`);
+  check(first.accounts && first.accounts.claude === "default", `first tab shows the pick: ${JSON.stringify(first.accounts)}`);
   const p3 = api.newTab();
   await waitPrompt(p3);
   const inThird = await readEcho(p3, 'echo "[$env:CLAUDE_CONFIG_DIR]"');
@@ -313,7 +345,7 @@ async function accountsScenario(first, api, send) {
     await waitPrompt(w1tab);
     const inW1 = await readEcho(w1tab, 'echo "[$env:CLAUDE_CONFIG_DIR]"');
     check(/\\claude-smoke\]$/.test(inW1), `workspace 1 new tab CLAUDE_CONFIG_DIR: ${inW1}`);
-    // A split in workspace 2 (panes start with their tab's workspace's accounts, as restored tabs and woken cards).
+    // A split in workspace 2 (panes start with their tab's workspace's accounts).
     const before = S.panes.size;
     api.ws.switchTo(ws2.id);
     const split = api.splitFocused("row");
@@ -630,8 +662,8 @@ async function procmonScenario(first, api) {
 
 // workspaces-a / workspaces-b: run twice with NOOK_SMOKE_WORKSPACES=1 and NOOK_SMOKE_PICK=<folder> on an empty
 // NOOK_HOME. A builds two workspaces (a split, a renamed tab, the second in the picked folder), switches back and
-// expands the sidebar; B checks they all come back: layout, title, sidebar, the second workspace started only
-// when opened, and in its folder.
+// expands the sidebar; B checks the workspaces and sidebar come back without their tabs (12/13: every start is on
+// the home screen) and that a tab opened in the second one starts in its folder.
 async function workspacesScenario(first, api, phase) {
   const problems = [];
   const check = (cond, what) => cond || problems.push(what);
@@ -687,24 +719,30 @@ async function workspacesScenario(first, api, phase) {
     check(!!again && !again.ended && api.panes.has(again.id), "the other workspace's shell keeps running");
     api.ws.toggle();
     check(document.body.classList.contains("expanded"), "sidebar expands");
+    // A name only phase a's file can carry back (a first run never makes it).
+    S.workspaces[1].name = "smoke-둘째";
     api.ws.save();
     await sleep(500);
     return { ok: problems.length === 0, problems };
   }
-  // b: everything came back.
+  // b: the workspaces and sidebar came back, their tabs did not (only the test's own new tab is open).
   await waitPrompt(first);
   check(S.workspaces.length === 2, `restored ${S.workspaces.length} workspaces`);
   check(S.sidebarExpanded === true, "sidebar state restored");
-  const mine = api.tabs.filter((t) => t.ws === S.workspaces[0].id);
-  check(mine.length === 2, `workspace 1 tabs: ${mine.length}`);
-  const t1 = mine[0];
-  check(t1 && t1.root && t1.root.type === "split", "tab 1 split restored");
-  check(mine[1] && mine[1].customTitle === "둘째", `tab 2 title: ${mine[1] && mine[1].customTitle}`);
-  check(api.tabs.every((t) => t.ws === S.workspaces[0].id), "workspace 2 not started before it is opened");
-  for (const id of [...api.panes.keys()]) await waitPrompt(api.panes.get(id));
+  // Phase a's file was read (its workspace name is back) and it held no tabs.
+  const file = window.__NOOK.workspaces;
+  check(S.workspaces[1] && S.workspaces[1].name === "smoke-둘째", `phase a's file was loaded: ${S.workspaces.map((w) => w.name)}`);
+  check(!!file && file.workspaces.every((w) => !(w.tabs || []).length && !w.active_tab_id), "the saved file has no tabs");
+  check(S.workspaces.every((w) => w.accounts && w.accounts.claude && w.accounts.codex), "each workspace has its accounts");
+  check(api.tabs.length === 1 && api.tabs[0] === first.tab, `tabs after restart: ${api.tabs.length} (only the test's own)`);
+  check(first.tab.root.type !== "split" && !api.tabs.some((t) => t.customTitle === "둘째"), "no saved tab came back");
+  check((await api.stats()).shells === 1, "one shell running: the test's");
   api.ws.switchTo(S.workspaces[1].id);
+  check(S.activeTab === null && !document.getElementById("empty").hidden, "workspace 2 opens on the home screen");
+  await until(() => document.getElementById("empty-new"), 2000);
+  document.getElementById("empty-new")?.click();
   const other = api.focused();
-  check(!!other, "workspace 2 opens with its tab");
+  check(!!other && other.tab.ws === S.workspaces[1].id, "a new tab in workspace 2");
   if (other) {
     await waitPrompt(other);
     await until(() => other.cwd, 3000);
@@ -1000,6 +1038,26 @@ async function paletteScenario(first, api) {
   modal.querySelector('[data-step="1"]').click();
   const applied = await until(() => !!api.state.config.terminal.copy_on_select === !cos0 && first.term.options.fontSize === font0 + 1, 3000);
   check(applied, `settings reached the terminal: copy_on_select=${api.state.config.terminal.copy_on_select} font=${first.term.options.fontSize}`);
+  // 오케스트레이션: a switch, a choice and the stepper reach settings.toml and come back (relative to how they were).
+  document.querySelector('.snav [data-sec="orchestration"]').click();
+  const o0 = { ...api.state.config.orchestration };
+  check(o0.astra_model && typeof o0.allow_carbon === "boolean", `orchestration settings arrived: ${JSON.stringify(o0)}`);
+  modal.querySelector('[data-osw="allow_carbon"]').click();
+  modal.querySelector(`[data-oseg="review"][data-v="${o0.review === "neon" ? "astra" : "neon"}"]`).click();
+  modal.querySelector(`[data-ostep="${o0.max_fix_rounds >= 3 ? -1 : 1}"]`).click();
+  const want = { allow_carbon: !o0.allow_carbon, review: o0.review === "neon" ? "astra" : "neon", max_fix_rounds: o0.max_fix_rounds >= 3 ? o0.max_fix_rounds - 1 : o0.max_fix_rounds + 1 };
+  // Rust answers each save with the file read back (a new config object): wait for one that carries all three.
+  const mineOnly = api.state.config;
+  const reloaded = () => api.state.config !== mineOnly && api.state.config.orchestration;
+  const orchSaved = await until(() => { const r = reloaded(); return r && r.allow_carbon === want.allow_carbon && r.review === want.review && r.max_fix_rounds === want.max_fix_rounds; }, 3000);
+  check(orchSaved, `orchestration saved and read back: ${JSON.stringify(reloaded())} wanted ${JSON.stringify(want)}`);
+  // Escape in the Astra model field undoes the typing and keeps the window open (Astra 12/13).
+  const field = modal.querySelector('[data-otext="astra_model"]');
+  const model0 = api.state.config.orchestration.astra_model;
+  field.focus();
+  field.value = "typed-but-not-saved";
+  field.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+  check(!!document.querySelector(".modal.settings") && field.value === model0, `Escape in the field: open=${!!document.querySelector(".modal.settings")} value=${field.value}`);
   document.querySelector('.snav [data-sec="keys"]').click();
   check(!!document.querySelector(".modal.shortcuts"), "단축키 section is the shortcut list");
   key({ key: "Escape", code: "Escape" });
@@ -1010,7 +1068,8 @@ async function paletteScenario(first, api) {
 // agents (fake agents via NOOK_AGENT_CMD_*): launch claude / codex (.cmd, as a split) / agy; work while watched
 // ends quietly; a question in a background tab raises a toast whose 보기 goes there; background work ends as
 // "finished" with a toast; codex exiting with 1 stays as 종료됨; no check stays pending once all rest.
-// agents-a / agents-b (NOOK_SMOKE_WORKSPACES=1): saved agent panes come back dormant; 새로 시작 / 셸로 열기 work.
+// agents-a / agents-b (NOOK_SMOKE_WORKSPACES=1): agent panes open when mine closes do not come back, and nothing
+// starts by itself (12/13: every start is on the home screen).
 // agent-fail: NOOK_AGENT_CMD_CODEX names a program that does not exist. With home in front before the reply, the
 // failed start still reaches home, the tab and the side like any other exit.
 async function agentFailScenario(first, api) {
@@ -1074,40 +1133,13 @@ async function agentsScenario(first, api, phase) {
   const toasts = () => [...document.querySelectorAll(".toast")].map((t) => t.textContent);
   if (phase !== "b") await waitPrompt(first);
   if (phase === "b") {
-    // The focused pane may be a dormant card; the restored shell is the one to wait for.
-    const shell = [...api.panes.values()].find((p) => !p.dormant && p.kind === "shell");
-    if (shell) await waitPrompt(shell);
-    const dormant = [...api.panes.values()].filter((p) => p.dormant);
-    check(dormant.length === 2, `dormant panes after restart: ${dormant.length}`);
+    await waitPrompt(first);
+    // Phase a's file was read (its workspaces are here), yet none of its panes came back.
+    check(api.state.workspaces[0].name === "smoke-agents", `phase a's file was loaded: ${api.state.workspaces[0].name}`);
+    const kinds = [...api.panes.values()].map((p) => p.kind);
+    check(kinds.join() === "shell", `panes after restart: ${kinds.join()} (only the test's shell)`);
     const stats = await api.stats();
-    const shells = [...api.panes.values()].filter((p) => !p.dormant).length;
-    check(stats.shells === shells && [...api.panes.values()].every((p) => p.dormant || p.kind === "shell"), `programs started: ${stats.shells}, shell panes: ${shells} (agents must not start by themselves)`);
-    const cl = dormant.find((p) => p.kind === "claude");
-    const cx = dormant.find((p) => p.kind === "codex");
-    check(!!cl && !!cl.el.querySelector(".dormant"), "claude card shown");
-    if (cl) A.goTo(cl);
-    await sleep(400);
-    await shot("dormant");
-    // A real mouse presses whatever is on top at that point (b.click() would not notice a cover).
-    if (cl) {
-      const hits = [...cl.el.querySelectorAll(".dormant button")].map((b) => {
-        const r = b.getBoundingClientRect();
-        const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-        return { a: b.dataset.a, ok: !!top && b.contains(top), top: top ? `${top.tagName}.${String(top.className).slice(0, 40)}` : "none", r: [r.x, r.y, r.width, r.height].map(Math.round) };
-      });
-      check(hits.length === 3 && hits.every((h) => h.ok), `card buttons on top: ${JSON.stringify(hits)}`);
-    }
-    if (cl) {
-      A.goTo(cl);
-      cl.el.querySelector('.dormant [data-a="start"]').click();
-      check(await until(() => text(cl).includes("? for shortcuts"), 8000), "새로 시작 started claude");
-    }
-    if (cx) {
-      A.goTo(cx);
-      cx.el.querySelector('.dormant [data-a="shell"]').click();
-      check(cx.kind === "shell" && !cx.dormant, "셸로 열기 opened a shell");
-      await waitPrompt(cx);
-    }
+    check(stats.shells === 1, `programs started: ${stats.shells} (agents must not start by themselves)`);
     return { ok: problems.length === 0, problems };
   }
   if (phase === "a") {
@@ -1117,6 +1149,7 @@ async function agentsScenario(first, api, phase) {
     await until(() => text(cl).includes("? for shortcuts"), 8000);
     const cx = A.newTab("codex");
     await until(() => text(cx).includes("Ask Codex"), 8000);
+    api.state.workspaces[0].name = "smoke-agents";
     api.ws.save();
     await sleep(600);
     return { ok: true };
@@ -1610,12 +1643,14 @@ async function chatScenario(first, api) {
 }
 
 // pipeline: the panel reads the fixture events (NOOK_PIPELINE_EVENTS, made by the runner from
-// tests/fixtures/pipeline), lists the tasks, shows one as bubbles, loads a brief when opened, gives way to the chat,
-// and nothing reads the file once it is closed.
+// tests/fixtures/pipeline with {DIR} and {NOW} filled in), lists the rooms with an unread dot, shows one as a chat
+// channel (names, @mentions, replies, summaries, Jev talking, who is typing), loads a brief when opened, gives way to
+// the chat, and nothing reads the file once it is closed.
 async function pipelineScenario(first, api) {
   const problems = [];
   const check = (cond, what) => cond || problems.push(what);
   const { on } = await import("./ipc.js");
+  const { pipelineState } = await import("./pipeline.js");
   const shot = (name) =>
     new Promise((resolve) => {
       on("shot-done", () => resolve());
@@ -1623,36 +1658,70 @@ async function pipelineScenario(first, api) {
     });
   await waitPrompt(first);
   const el = document.getElementById("pipeline");
+  // Seen before: room a up to its plan (so its later steps are unread), the rest up to date.
+  localStorage.setItem("nook.pipeline.seen", JSON.stringify({ g: "9999-12-31 00:00:00", "other:d:/old": "2026-12-10 09:40:00", a: "2026-12-10 09:05:00", b: "2026-12-10 09:01:00" }));
   check((await api.stats()).pipeline === false, "nothing reads the file before the panel opens");
   check(!api.startsDrag(document.getElementById("pipe-btn")), "the panel button gets its click");
   document.getElementById("pipe-btn").click();
   check(!el.hidden && document.body.classList.contains("pipeline-open"), "panel open");
   const rows = () => [...el.querySelectorAll(".ptask")];
-  check(await untilTrue(() => rows().length === 3, 5000), `three tasks: ${rows().length}`);
+  check(await untilTrue(() => rows().length === 4, 5000), `four rooms: ${rows().length}`);
   check((await api.stats()).pipeline === true, "reading while open");
-  // Newest first: the old error (09:40), the nook task (last step 09:31), the other repo (09:01).
-  check(rows().map((r) => r.dataset.task).join() === "other:d:/old,a,b", `order: ${rows().map((r) => r.dataset.task).join()}`);
+  // Newest first: the room going on now, the old error (09:40), the nook task (last step 09:31), the other repo (09:01).
+  check(rows().map((r) => r.dataset.task).join() === "g,other:d:/old,a,b", `order: ${rows().map((r) => r.dataset.task).join()}`);
   const a = rows().find((r) => r.dataset.task === "a");
   check(a && a.textContent.includes("nook") && a.textContent.includes("끝") && a.textContent.includes("상단 줄"), `nook task row: ${a && a.textContent}`);
+  check(rows().filter((r) => r.classList.contains("unread")).map((r) => r.dataset.task).join() === "a", `unread: ${rows().filter((r) => r.classList.contains("unread")).map((r) => r.dataset.task).join()}`);
+  const g = rows().find((r) => r.dataset.task === "g");
+  check(g && g.querySelector(".ptitle")?.textContent === "단톡방 시험" && g.querySelector(".plast")?.textContent === "Carbon 입력 중…", `room row: ${g && g.textContent}`);
   await shot("pipeline-list");
-  a?.click();
+  // The room going on: Claude's opening line, Jev's pick, Claude asking Neon (@), Neon's TLDR (a reply to the ask),
+  // Claude's progress (a summary), Claude asking Carbon, and Carbon typing.
+  g?.click();
+  await sleep(100);
+  // Instagram DMs (12/13): Jev is a centred note; Claude's progress and its ask to Carbon are one run (name over the
+  // first, picture by the last).
+  const gm = [...el.querySelectorAll(".pmsg")];
+  const names = gm.map((m) => m.querySelector(".pname")?.textContent.replace("요약", "") || "·");
+  check(names.join() === "Claude,Claude,Neon,Claude,·", `speakers (· = same run): ${names.join()}`);
+  check(/^Jev 이번 판은 계획 high/.test(el.querySelector(".pnote .ptext")?.textContent || ""), `Jev's note: ${el.querySelector(".pnote")?.textContent}`);
+  check(gm[1]?.querySelector(".pto")?.textContent === "@Neon", "Claude asks @Neon");
+  check(gm[4]?.querySelector(".pto")?.textContent === "@Carbon" && gm[4].classList.contains("pos-last") && gm[4].querySelector(".cavatar img") && !gm[3]?.querySelector(".cavatar img"), "the ask to Carbon ends Claude's run, with the picture");
+  check(/3단계, 완료 기준 4개요/.test(gm[2]?.querySelector(".ptext")?.textContent || "") && /^계획 · 35만 토큰/.test(gm[2]?.querySelector(".pmeta")?.textContent || ""), `Neon's answer: ${gm[2]?.textContent}`);
+  check(gm[2]?.querySelector(".prlabel")?.textContent === "Claude에게 답장" && gm[2]?.querySelector(".prquote")?.textContent === "이 계획 봐줘", `Neon replies to the ask: ${gm[2]?.querySelector(".preply")?.textContent}`);
+  check(gm[3]?.querySelector(".ptag")?.textContent === "요약", "Claude's progress line is tagged as a summary");
+  check(!el.querySelector(".pmsg.me"), "nothing of the user's yet");
+  check(el.querySelectorAll(".pday").length === 1, "one day line");
+  const typingRow = el.querySelector(".ptyping");
+  check(typingRow && /Carbon/.test(typingRow.textContent) && /입력 중 · \d+분/.test(typingRow.textContent), `typing: ${typingRow && typingRow.textContent}`);
+  check(pipelineState().typingTimer === true, "the typing minutes tick while shown");
+  await shot("pipeline-room");
+  el.querySelector('[data-a="back"]')?.click();
+  check(pipelineState().typingTimer === true, "the list still ticks: its preview says who is typing");
+  rows().find((r) => r.dataset.task === "a")?.click();
   await sleep(100);
   const msgs = [...el.querySelectorAll(".pmsg")];
-  // start (Jev), plan (Claude's brief + Neon), review without an id (Claude's brief + Astra), next (Jev).
-  check(msgs.length === 6, `bubbles: ${msgs.length}`);
-  const heads = msgs.map((m) => m.querySelector(".phead")?.firstChild?.textContent || "");
-  check(heads[2].startsWith("Neon · 계획 · 19.8만 토큰") && heads[4].startsWith("Astra · 검수") && heads[5] === "Jev · 다음: 끝", `heads: ${heads.join(" | ")}`);
-  check(msgs[1].classList.contains("user") && /avatars\/agy\.png$/.test(msgs[2].querySelector("img")?.getAttribute("src") || ""), "Claude's brief on the right, Neon with its picture");
+  // Plan (Claude's ask + Neon), review without an id (Claude's ask + Astra); Jev's pick and call are notes.
+  check(msgs.length === 4, `messages: ${msgs.length}`);
+  const who = msgs.map((m) => m.querySelector(".pname")?.textContent || "");
+  check(who.join() === "Claude,Neon,Claude,Astra", `speakers: ${who.join()}`);
+  const notes = [...el.querySelectorAll(".pnote")];
+  check(notes.length === 2 && /끝! 깔끔하네/.test(notes[1].textContent), `Jev's notes: ${notes.map((n) => n.textContent).join(" | ")}`);
+  check(/^계획 · 19\.8만 토큰/.test(msgs[1].querySelector(".pmeta")?.textContent || ""), `Neon's meta: ${msgs[1].querySelector(".pmeta")?.textContent}`);
+  check(/avatars\/agy\.png$/.test(msgs[1].querySelector(".cavatar img")?.getAttribute("src") || ""), "Neon with its picture");
+  check(el.querySelector(".pcomp.off") && el.querySelector(".pcomp textarea").disabled, "a room not started from a mine tab cannot be written to");
   // The same brief went to Neon and Astra: Astra's copy opened first (Neon's closed) loads too, then Neon's.
-  const d2 = msgs[3].querySelector("details.pfile");
+  const d2 = msgs[2].querySelector("details.pfile");
   if (d2) d2.open = true;
   check(await untilTrue(() => d2 && /Fixture brief/.test(d2.textContent), 5000), `Astra's copy of the brief: ${d2 && d2.textContent.slice(0, 80)}`);
-  const d = msgs[1].querySelector("details.pfile");
+  const d = msgs[0].querySelector("details.pfile");
   if (d) d.open = true;
   check(await untilTrue(() => d && /Fixture brief/.test(d.textContent) && d.querySelector("strong"), 5000), `brief loaded as markdown: ${d && d.textContent.slice(0, 80)}`);
   await shot("pipeline-task");
   el.querySelector('[data-a="back"]')?.click();
-  check(rows().length === 3, "back to the list");
+  check(rows().length === 4, "back to the list");
+  check(!rows().some((r) => r.classList.contains("unread")), "room a read");
+  check(JSON.parse(localStorage.getItem("nook.pipeline.seen") || "{}").a?.t === "2026-12-10 09:31:00", "read state kept");
   // The chat takes the place: this one closes and stops reading.
   document.getElementById("chat-btn").click();
   check(el.hidden && !document.getElementById("chat").hidden && !document.body.classList.contains("pipeline-open"), "the chat replaced the panel");
@@ -1666,15 +1735,75 @@ async function pipelineScenario(first, api) {
   // Closed on a task with its brief open, then reopened: the brief is asked for before the log is read again (and
   // refused then), yet it ends up loaded.
   document.getElementById("pipe-btn").click();
-  check(await untilTrue(() => rows().length === 3, 5000), "reopened");
+  check(await untilTrue(() => rows().length === 4, 5000), "reopened");
   rows().find((r) => r.dataset.task === "a")?.click();
   el.querySelector('[data-a="close"]')?.click();
   check(el.hidden, "closed on the task");
   document.getElementById("pipe-btn").click();
   const briefNow = () => el.querySelector(".pmsg details.pfile[open] .pbody")?.textContent || "";
   check(await untilTrue(() => /Fixture brief/.test(briefNow()), 5000), `brief after reopening: ${briefNow().slice(0, 80)}`);
+  el.querySelector('[data-a="back"]')?.click();
+
+  // Writing in a room (12/13): a task started from this tab (its start line carries MINE_PANE and MINE_RUN, as jev.py
+  // writes it, and claude_pid = this shell, standing in for Claude Code: NOOK_SMOKE_CLAUDE_EXE is its exe) takes a
+  // picture by Ctrl+V and a message; both are typed into this tab, which reads keys until Enter and prints what it got.
+  const start = `Add-Content -LiteralPath $env:NOOK_PIPELINE_EVENTS -Encoding utf8 -Value ('{"t":"' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '","task_id":"s","repo":"d:/smoke","actor":"jev","kind":"start","say":"보내기 시험","pane":"' + $env:MINE_PANE + '","mine_run":"' + $env:MINE_RUN + '","claude_pid":"' + $PID + '"}')\r`;
+  first.send({ t: "input", id: first.id, d: start });
+  await quiet(first, 300, 8000);
+  first.send({ t: "input", id: first.id, d: "$s=''; while(($k=[Console]::ReadKey($true)).KeyChar -ne [char]13){ $s+=$k.KeyChar }; Write-Output ('GOT:' + $s.Replace([string][char]27,'<ESC>').Replace([string][char]10,'<LF>'))\r" });
+  check(await untilTrue(() => rows().length === 5 && rows()[0].dataset.task === "s", 5000), `the new room: ${rows().map((r) => r.dataset.task).join()}`);
+  rows()[0].click();
+  await sleep(100);
+  const comp = el.querySelector(".pcomp");
+  const ta = comp?.querySelector("textarea");
+  check(comp && !comp.hidden && !comp.classList.contains("off") && ta && !ta.disabled, `the room started here can be written to: ${comp && comp.className}`);
+  // A 120×80 picture, as a screenshot pasted from the clipboard would come.
+  const cv = document.createElement("canvas");
+  cv.width = 120;
+  cv.height = 80;
+  const g2 = cv.getContext("2d");
+  g2.fillStyle = "#9fcafc";
+  g2.fillRect(0, 0, 120, 80);
+  g2.fillStyle = "#573e5c";
+  g2.fillRect(20, 20, 50, 40);
+  const png = await new Promise((r) => cv.toBlob(r, "image/png"));
+  const dt = new DataTransfer();
+  dt.items.add(new File([png], "a.png", { type: "image/png" }));
+  ta?.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+  check(await untilTrue(() => comp.querySelector(".pthumb img")?.naturalWidth === 120, 5000), `the pasted picture waits by the box: ${comp?.querySelector(".pthumbs")?.innerHTML}`);
+  ta.value = "스모크 보냄";
+  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  check(await untilTrue(() => pipelineState().sending === null, 5000), "the message went");
+  check(comp.querySelector(".pcnote").hidden, `no error: ${comp.querySelector(".pcnote").textContent}`);
+  check(ta.value === "" && !comp.querySelector(".pthumb"), "the box is empty again");
+  const mine = () => el.querySelector(".pmsg.me");
+  check(await untilTrue(() => mine() && mine().querySelector(".pimg")?.naturalWidth === 120, 5000), `the user's bubble with the picture: ${mine()?.outerHTML.slice(0, 200)}`);
+  check(/스모크 보냄/.test(mine()?.querySelector(".ptext")?.textContent || ""), "the user's words in it");
+  await shot("pipeline-sent");
+  const screen = () => {
+    const b = first.term.buffer.active;
+    let all = "";
+    for (let y = 0; y <= b.baseY + b.cursorY; y++) {
+      const line = b.getLine(y);
+      if (line) all += (line.isWrapped ? "" : "\n") + line.translateToString(true);
+    }
+    return all;
+  };
+  check(await untilTrue(() => /GOT:.*\(단톡방\) 스모크 보냄/.test(screen()), 5000), `the tab got the message: ${screen().split("\n").filter((l) => l.includes("GOT:")).join(" | ").slice(0, 300)}`);
+  check(/GOT:.*pipeline-images\\\d+-[0-9a-f]{8}\.png/.test(screen()), "and the picture's path");
   el.querySelector('[data-a="close"]')?.click();
   return { ok: problems.length === 0, problems };
+}
+
+// pipeline-idle-typing / pipeline-idle-still: the panel open on a room with someone typing (g) or without (a), then
+// nothing: for measuring what the typing dots and minute ticks cost (scripts\measure.ps1).
+async function pipelineIdle(first, room) {
+  await waitPrompt(first);
+  document.getElementById("pipe-btn").click();
+  await untilTrue(() => document.querySelector(`#pipeline .ptask[data-task="${room}"]`), 5000);
+  document.querySelector(`#pipeline .ptask[data-task="${room}"]`)?.click();
+  return new Promise(() => {});
 }
 
 async function idle3Scenario(first, api) {
@@ -1710,6 +1839,8 @@ export async function run(kind, pane, send, api) {
     else if (kind === "statusbar") res = await statusbarScenario(pane, api);
     else if (kind === "chat") res = await chatScenario(pane, api);
     else if (kind === "pipeline") res = await pipelineScenario(pane, api);
+    else if (kind === "pipeline-idle-typing") res = await pipelineIdle(pane, "g");
+    else if (kind === "pipeline-idle-still") res = await pipelineIdle(pane, "a");
     else throw new Error(`unknown smoke scenario: ${kind}`);
     send({ t: "smoke", ok: res.ok, detail: res });
   } catch (e) {

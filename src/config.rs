@@ -210,11 +210,7 @@ pub fn validate_theme(t: &mut Theme, warnings: &mut Vec<String>) {
 /// they are. Refuses to touch a file that does not parse (the user is probably editing it). Atomic.
 pub fn patch_theme(file: &Path, theme: &Theme) -> Result<(), String> {
     use toml_edit::{DocumentMut, Value};
-    let text = match std::fs::read_to_string(file) {
-        Ok(t) => t,
-        Err(_) if !file.exists() => default_file(),
-        Err(e) => return Err(e.to_string()),
-    };
+    let (text, fresh) = current_text(file)?;
     let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
         format!(
             "settings.toml에 문법 오류가 있어 테마를 저장하지 않았습니다: {}",
@@ -242,7 +238,32 @@ pub fn patch_theme(file: &Path, theme: &Theme) -> Result<(), String> {
     for (key, v) in values {
         set_value(table, key, v);
     }
-    write_atomic(file, &doc.to_string())
+    write_atomic(file, &doc.to_string(), fresh)
+}
+
+/// The file as it is now, to write a change into: the default text only when there truly is no file (not when it
+/// cannot be read this moment: locked, being replaced), and never an empty one (an editor halfway through saving: the
+/// change would be laid over nothing and every other setting and comment lost).
+/// `true` with the default text: written only if the file is still not there then (an editor's new file wins).
+fn current_text(file: &Path) -> Result<(String, bool), String> {
+    match std::fs::read_to_string(file) {
+        Ok(t) if t.trim().is_empty() => Err("settings.toml이 비어 있어 저장하지 않았습니다".into()),
+        Ok(t) => Ok((t, false)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            && std::fs::symlink_metadata(file).is_err_and(|m| m.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok((default_file(), true))
+        }
+        Err(e) => Err(format!("settings.toml을 읽지 못해 저장하지 않았습니다: {e}")),
+    }
+}
+
+/// Moves `from` to `to` unless `to` exists (then an error), in one step.
+fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    if unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// A file that parses as TOML but not as nook's settings (a wrong type somewhere) is being edited: leave it.
@@ -281,10 +302,23 @@ fn set_value(table: &mut toml_edit::Table, key: &str, mut v: toml_edit::Value) {
     }
 }
 
-fn write_atomic(file: &Path, text: &str) -> Result<(), String> {
-    let tmp = file.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, file).map_err(|e| e.to_string())
+/// `only_new`: the file was not there when read; it is not replaced if it has appeared since.
+fn write_atomic(file: &Path, text: &str, only_new: bool) -> Result<(), String> {
+    use std::io::Write;
+    // A temp name of its own (mine and mine-native may both save at once), on the disk before the rename, and not
+    // left behind when something fails.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = file.with_extension(format!("toml.{}-{n}.tmp", std::process::id()));
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    let done = written.and_then(|_| if only_new { move_no_replace(&tmp, file) } else { std::fs::rename(&tmp, file) });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done.map_err(|e| e.to_string())
 }
 
 /// Writes some `[terminal]` or `[keys]` values (from the settings screen or the palette) the same careful way as
@@ -300,22 +334,30 @@ pub fn patch_section(
             toml::Table::try_from(Terminal::default()).map(|t| t.keys().cloned().collect()).unwrap_or_default()
         }
         "keys" => default_keys().keys().cloned().collect(),
+        // Some of [theme]'s keys only (mine-native: the sliders that moved, laid over the file as it is now).
+        "theme" => toml::Table::try_from(Theme::default()).map(|t| t.keys().cloned().collect()).unwrap_or_default(),
+        "orchestration" => toml::Table::try_from(Orchestration::default())
+            .map(|t| t.keys().cloned().collect())
+            .unwrap_or_default(),
         _ => return Err(format!("모르는 설정 묶음: {section}")),
     };
-    let text = match std::fs::read_to_string(file) {
-        Ok(t) => t,
-        Err(_) if !file.exists() => default_file(),
-        Err(e) => return Err(e.to_string()),
-    };
+    let (text, fresh) = current_text(file)?;
     let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
         format!("settings.toml에 문법 오류가 있어 저장하지 않았습니다: {}", e.to_string().lines().next().unwrap_or(""))
     })?;
     refuse_unreadable(&text)?;
+    // [[orchestration]] (an array) or a value under that name: saving would replace it and lose what is in it.
+    if section == "orchestration" && doc.get(section).is_some_and(|i| !i.is_table() && !i.is_inline_table()) {
+        return Err("settings.toml의 [orchestration]이 표가 아니라 저장하지 않았습니다".into());
+    }
     to_table(&mut doc, section);
     let table = doc[section].as_table_mut().ok_or("table")?;
     for (key, v) in values {
         if !known.contains(key) {
             return Err(format!("모르는 설정: {section}.{key}"));
+        }
+        if section == "orchestration" {
+            check_orchestration_value(key, v)?;
         }
         let value: Value = match v {
             serde_json::Value::String(s) => s.as_str().into(),
@@ -334,7 +376,166 @@ pub fn patch_section(
     if let Some(w) = parse(&new_text, None).warnings.into_iter().find(|w| !before.contains(w)) {
         return Err(w);
     }
-    write_atomic(file, &new_text)
+    write_atomic(file, &new_text, fresh)
+}
+
+/// Who plans, codes and reviews in the dev pipeline, and how hard (Settings → 오케스트레이션, user 12/13). mine only
+/// stores it; the pipeline scripts read this section (`D:\ERCraft-work\dev-pipeline\orchestration.py`, same rules).
+/// The defaults are the flow as it ran before, with the user's "no Carbon, review with Astra 6.3 only" (review is
+/// Astra, not Jev's pick; "auto" is a choice). Read leniently, value by value (`orchestration_from`): a wrong type in
+/// this section must not cost the rest of the file (Astra 12/13).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Orchestration {
+    /// "auto" (Jev and the rules decide), "always", "never".
+    pub plan_mode: String,
+    /// "auto", "high", "xhigh".
+    pub plan_depth: String,
+    /// "auto" (small jobs to Sonnet) or "opus".
+    pub coder: String,
+    /// "auto", "high", "xhigh".
+    pub code_effort: String,
+    /// "auto", "astra", "astra+neon", "neon".
+    pub review: String,
+    /// When review is "auto": trivial changes may go to Carbon.
+    pub allow_carbon: bool,
+    pub astra_model: String,
+    /// "high" or "xhigh".
+    pub astra_effort: String,
+    /// 1-3; the other safety rules stay as they are.
+    pub max_fix_rounds: u32,
+    /// Claude's progress lines in the group chat.
+    pub progress_chat: bool,
+}
+
+impl Default for Orchestration {
+    fn default() -> Self {
+        Orchestration {
+            plan_mode: "auto".into(),
+            plan_depth: "auto".into(),
+            coder: "auto".into(),
+            code_effort: "auto".into(),
+            review: "astra".into(),
+            allow_carbon: false,
+            astra_model: "gpt-6.3-astra".into(),
+            astra_effort: "high".into(),
+            max_fix_rounds: 2,
+            progress_chat: true,
+        }
+    }
+}
+
+const ORCH_CHOICES: [(&str, &[&str]); 6] = [
+    ("plan_mode", &["auto", "always", "never"]),
+    ("plan_depth", &["auto", "high", "xhigh"]),
+    ("coder", &["auto", "opus"]),
+    ("code_effort", &["auto", "high", "xhigh"]),
+    ("review", &["auto", "astra", "astra+neon", "neon"]),
+    ("astra_effort", &["high", "xhigh"]),
+];
+
+/// A model name the pipeline may pass on: no control characters, then trimmed, 1-64 of A-Z a-z 0-9 . _ : -
+/// (dev-pipeline/orchestration.py applies the same rule).
+fn astra_model_ok(m: &str) -> Option<String> {
+    if m.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
+        return None;
+    }
+    let t = m.trim();
+    (!t.is_empty() && t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))).then(|| t.to_string())
+}
+
+/// One value the settings window wants to save, checked on its own (a warning the file already had must not let a
+/// second bad value through).
+fn check_orchestration_value(key: &str, v: &serde_json::Value) -> Result<(), String> {
+    let ok = match key {
+        "allow_carbon" | "progress_chat" => v.is_boolean(),
+        "max_fix_rounds" => v.as_i64().is_some_and(|n| (1..=3).contains(&n)),
+        "astra_model" => v.as_str().and_then(astra_model_ok).is_some(),
+        k => match ORCH_CHOICES.iter().find(|(n, _)| *n == k) {
+            Some((_, choices)) => v.as_str().is_some_and(|s| choices.contains(&s)),
+            None => return Err(format!("모르는 설정: orchestration.{key}")),
+        },
+    };
+    if ok { Ok(()) } else { Err(format!("orchestration.{key}: 쓸 수 없는 값")) }
+}
+
+/// The [orchestration] table, value by value: a missing or wrongly typed value is the default (with a warning).
+fn orchestration_from(t: Option<&toml::Value>, warnings: &mut Vec<String>) -> Orchestration {
+    let mut o = Orchestration::default();
+    let Some(toml::Value::Table(t)) = t else {
+        if t.is_some() {
+            warnings.push("orchestration: 표여야 함".into());
+        }
+        return o;
+    };
+    let known = toml::Table::try_from(Orchestration::default()).unwrap_or_default();
+    for (k, v) in t {
+        if !known.contains_key(k) {
+            warnings.push(format!("모르는 설정: orchestration.{k}"));
+            continue;
+        }
+        let typed = match (k.as_str(), v) {
+            ("allow_carbon", toml::Value::Boolean(b)) => {
+                o.allow_carbon = *b;
+                true
+            }
+            ("progress_chat", toml::Value::Boolean(b)) => {
+                o.progress_chat = *b;
+                true
+            }
+            ("max_fix_rounds", toml::Value::Integer(n)) => {
+                o.max_fix_rounds = u32::try_from(*n).unwrap_or(0);
+                true
+            }
+            (k, toml::Value::String(s)) => {
+                match k {
+                    "plan_mode" => o.plan_mode = s.clone(),
+                    "plan_depth" => o.plan_depth = s.clone(),
+                    "coder" => o.coder = s.clone(),
+                    "code_effort" => o.code_effort = s.clone(),
+                    "review" => o.review = s.clone(),
+                    "astra_model" => o.astra_model = s.clone(),
+                    "astra_effort" => o.astra_effort = s.clone(),
+                    _ => {}
+                }
+                !matches!(k, "allow_carbon" | "progress_chat" | "max_fix_rounds")
+            }
+            _ => false,
+        };
+        if !typed {
+            warnings.push(format!("orchestration.{k}: 형식이 맞지 않아 기본값"));
+        }
+    }
+    validate_orchestration(&mut o, warnings);
+    o
+}
+
+/// Puts back the default of each orchestration value that is not one of its choices.
+pub fn validate_orchestration(o: &mut Orchestration, warnings: &mut Vec<String>) {
+    let d = Orchestration::default();
+    let mut pick = |name: &str, v: &mut String, choices: &[&str], def: &str| {
+        if !choices.contains(&v.as_str()) {
+            warnings.push(format!("orchestration.{name}: {} 중 하나여야 함", choices.join("·")));
+            *v = def.to_string();
+        }
+    };
+    pick("plan_mode", &mut o.plan_mode, &["auto", "always", "never"], &d.plan_mode);
+    pick("plan_depth", &mut o.plan_depth, &["auto", "high", "xhigh"], &d.plan_depth);
+    pick("coder", &mut o.coder, &["auto", "opus"], &d.coder);
+    pick("code_effort", &mut o.code_effort, &["auto", "high", "xhigh"], &d.code_effort);
+    pick("review", &mut o.review, &["auto", "astra", "astra+neon", "neon"], &d.review);
+    pick("astra_effort", &mut o.astra_effort, &["high", "xhigh"], &d.astra_effort);
+    match astra_model_ok(&o.astra_model) {
+        Some(m) => o.astra_model = m,
+        None => {
+            warnings.push("orchestration.astra_model: 영문·숫자·._:- 64자까지".into());
+            o.astra_model = d.astra_model;
+        }
+    }
+    if !(1..=3).contains(&o.max_fix_rounds) {
+        warnings.push("orchestration.max_fix_rounds: 1~3".into());
+        o.max_fix_rounds = d.max_fix_rounds;
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -349,6 +550,9 @@ pub enum Keys {
 pub struct Config {
     pub terminal: Terminal,
     pub theme: Theme,
+    /// Read by `orchestration_from` (value by value), not by serde: see `Orchestration`.
+    #[serde(skip_deserializing)]
+    pub orchestration: Orchestration,
     /// Action → shortcut(s). Merged over `default_keys()`; "" turns an action's shortcut off.
     pub keys: BTreeMap<String, Keys>,
 }
@@ -404,6 +608,8 @@ pub fn default_keys() -> BTreeMap<String, Keys> {
 pub struct Loaded {
     pub config: Config,
     pub warnings: Vec<String>,
+    /// The file's own settings (false: it could not be read or parsed, and `config` is the one in force before).
+    pub fresh: bool,
 }
 
 pub fn path() -> PathBuf {
@@ -414,14 +620,32 @@ pub fn path() -> PathBuf {
 pub fn load(file: &Path, previous: Option<&Config>) -> Loaded {
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
-        Err(_) => {
-            if !file.exists() {
-                if let Some(dir) = file.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = std::fs::write(file, default_file());
+        // Not there: the default file is written and used. One that appeared meanwhile (an editor saving) is read
+        // instead; if that cannot be read, the settings in force stay.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
             }
-            default_file()
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = f.write_all(default_file().as_bytes());
+                    default_file()
+                }
+                Err(_) => match std::fs::read_to_string(file) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let warnings = vec![format!("설정 파일을 읽지 못해 이전 설정을 씁니다: {e}")];
+                        return Loaded { config: previous.cloned().unwrap_or_else(with_defaults), warnings, fresh: false };
+                    }
+                },
+            }
+        }
+        // There but not readable (not UTF-8, locked by an editor, access taken away): the settings in force stay, as
+        // for a file that does not parse; the defaults would silently turn off a paste question or turn OSC 52 back on.
+        Err(e) => {
+            let warnings = vec![format!("설정 파일을 읽지 못해 이전 설정을 씁니다: {e}")];
+            return Loaded { config: previous.cloned().unwrap_or_else(with_defaults), warnings, fresh: false };
         }
     };
     parse(&text, previous)
@@ -434,7 +658,7 @@ pub fn parse(text: &str, previous: Option<&Config>) -> Loaded {
         Err(e) => {
             let first = e.to_string().lines().next().unwrap_or("").to_string();
             warnings.push(format!("설정 파일을 읽지 못해 이전 설정을 씁니다: {first}"));
-            return Loaded { config: previous.cloned().unwrap_or_else(with_defaults), warnings };
+            return Loaded { config: previous.cloned().unwrap_or_else(with_defaults), warnings, fresh: false };
         }
     };
     if let Ok(table) = text.parse::<toml::Table>() {
@@ -452,6 +676,7 @@ pub fn parse(text: &str, previous: Option<&Config>) -> Loaded {
                         warnings.push(format!("모르는 설정: theme.{name}"));
                     }
                 }
+                ("orchestration", _) => {}
                 ("keys", _) => {}
                 (other, _) => warnings.push(format!("모르는 설정: {other}")),
             }
@@ -468,11 +693,12 @@ pub fn parse(text: &str, previous: Option<&Config>) -> Loaded {
     config.keys = keys;
     validate(&mut config.terminal, &mut warnings);
     validate_theme(&mut config.theme, &mut warnings);
-    Loaded { config, warnings }
+    config.orchestration = orchestration_from(text.parse::<toml::Table>().ok().as_ref().and_then(|t| t.get("orchestration")), &mut warnings);
+    Loaded { config, warnings, fresh: true }
 }
 
 fn with_defaults() -> Config {
-    Config { terminal: Terminal::default(), theme: Theme::default(), keys: default_keys() }
+    Config { terminal: Terminal::default(), theme: Theme::default(), orchestration: Orchestration::default(), keys: default_keys() }
 }
 
 fn validate(t: &mut Terminal, warnings: &mut Vec<String>) {
@@ -578,6 +804,17 @@ pub fn default_file() -> String {
         };
         s += &format!("{action} = {v}\n");
     }
+    let o = Orchestration::default();
+    s += "\n# 개발 파이프라인이 따르는 설정 (설정 창 → 오케스트레이션). 기획·코딩·검수를 누가, 얼마나 깊게\n[orchestration]\n";
+    s += "# 기획: \"auto\"(Jev가 정함), \"always\", \"never\" / 깊이: \"auto\", \"high\", \"xhigh\"\n";
+    s += &format!("plan_mode = {}\nplan_depth = {}\n", toml_str(&o.plan_mode), toml_str(&o.plan_depth));
+    s += "# 코딩: \"auto\"(작은 일은 Sonnet) 또는 \"opus\" / 깊이: \"auto\", \"high\", \"xhigh\"\n";
+    s += &format!("coder = {}\ncode_effort = {}\n", toml_str(&o.coder), toml_str(&o.code_effort));
+    s += "# 검수: \"auto\", \"astra\", \"astra+neon\", \"neon\" / 자동일 때 사소한 건 Carbon에 맡길지\n";
+    s += &format!("review = {}\nallow_carbon = {}\n", toml_str(&o.review), o.allow_carbon);
+    s += &format!("astra_model = {}\nastra_effort = {}\n", toml_str(&o.astra_model), toml_str(&o.astra_effort));
+    s += "# 고치기 최대 횟수 (1~3) / 단톡방 진행 알림\n";
+    s += &format!("max_fix_rounds = {}\nprogress_chat = {}\n", o.max_fix_rounds, o.progress_chat);
     s
 }
 
@@ -612,13 +849,21 @@ pub fn watch(file: PathBuf, changed: impl Fn() + Send + 'static) {
             unsafe { WaitForSingleObject(h, INFINITE) };
             // Editors often write in two steps; let them finish.
             std::thread::sleep(std::time::Duration::from_millis(150));
-            let now = stamp(&file);
+            // Watching again before looking: a save landing while this one is handled signals anew (re-arming after
+            // the look would swallow it).
+            if unsafe { FindNextChangeNotification(h) } == 0 {
+                return;
+            }
+            let mut now = stamp(&file);
+            // Empty: maybe a save halfway through (an editor that empties the file first). Looked at again a moment
+            // later; still empty, it is meant (the defaults).
+            if now.is_some_and(|(_, len)| len == 0) {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                now = stamp(&file);
+            }
             if now != last && now.is_some() {
                 last = now;
                 changed();
-            }
-            if unsafe { FindNextChangeNotification(h) } == 0 {
-                return;
             }
         }
     });
@@ -627,6 +872,44 @@ pub fn watch(file: PathBuf, changed: impl Fn() + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_saved_with_a_byte_order_mark_reads() {
+        // Some editors save UTF-8 with a BOM in front.
+        let l = parse("\u{feff}[terminal]\nfont_size = 15\n", None);
+        assert!(l.fresh, "{:?}", l.warnings);
+        assert_eq!(l.config.terminal.font_size, 15.);
+        // A save over it changes the value in its [terminal] (no second [terminal] after a header the BOM hid).
+        let dir = std::env::temp_dir().join(format!("nook-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("settings.toml");
+        std::fs::write(&f, "\u{feff}# mine\n[terminal]\nfont_size = 15\n").unwrap();
+        let m = serde_json::json!({"font_size": 16}).as_object().unwrap().clone();
+        patch_section(&f, "terminal", &m).unwrap();
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(text.matches("[terminal]").count(), 1, "{text}");
+        let l = parse(&text, None);
+        assert!(l.fresh && l.config.terminal.font_size == 16., "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_file_keeps_the_settings_in_force() {
+        let dir = std::env::temp_dir().join(format!("nook-config-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("settings.toml");
+        std::fs::write(&f, b"[terminal]\nconfirm_multiline_paste = true\n\xff").unwrap();
+        let mut before = with_defaults();
+        before.terminal.confirm_multiline_paste = true;
+        before.terminal.osc52 = false;
+        let l = load(&f, Some(&before));
+        assert_eq!(l.config, before);
+        assert!(l.warnings[0].starts_with("설정 파일을 읽지 못해"), "{:?}", l.warnings);
+        // Still there, not replaced by the default file.
+        assert!(std::fs::read(&f).unwrap().ends_with(b"\xff"));
+        std::fs::remove_file(&f).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn theme_defaults_and_bad_values() {
@@ -661,6 +944,59 @@ mod tests {
         let l = parse("[theme]\nwallpaper_dim = -1\nwallpaper_blur = 21\nwallpaper_fit = \"stretch\"\n", None);
         assert_eq!(l.warnings.len(), 3, "{:?}", l.warnings);
         assert_eq!(l.config.theme, Theme::default());
+    }
+
+    #[test]
+    fn orchestration_defaults_and_bad_values() {
+        assert_eq!(Orchestration::default().review, "astra", "the user: review with Astra only");
+        let l = parse("[orchestration]\nreview = \"astra+neon\"\nmax_fix_rounds = 3\n", None);
+        assert!(l.warnings.is_empty(), "{:?}", l.warnings);
+        assert_eq!((l.config.orchestration.review.as_str(), l.config.orchestration.max_fix_rounds), ("astra+neon", 3));
+        // A wrong type costs only that value, not the rest of the file.
+        let typed = parse("[terminal]\nfont_size = 18\n[orchestration]\nmax_fix_rounds = -1\nprogress_chat = false\nallow_carbon = \"yes\"\n", None);
+        assert_eq!(typed.config.terminal.font_size, 18.0);
+        assert!(!typed.config.orchestration.progress_chat);
+        assert_eq!((typed.config.orchestration.max_fix_rounds, typed.config.orchestration.allow_carbon), (2, false));
+        assert_eq!(astra_model_ok("\u{1c}gpt-6.4-astra"), None, "control characters are refused, as in Python");
+        assert_eq!(astra_model_ok("  gpt-6.4-astra "), Some("gpt-6.4-astra".into()));
+        assert!(!l.config.orchestration.allow_carbon, "Carbon off by default");
+        assert_eq!(l.config.orchestration.astra_model, "gpt-6.3-astra");
+        let bad = parse(
+            "[orchestration]\nplan_mode = \"sometimes\"\nmax_fix_rounds = 4\nastra_model = \"gpt x; rm\"\nnope = 1\n",
+            None,
+        );
+        assert_eq!(bad.config.orchestration, Orchestration::default());
+        assert_eq!(bad.warnings.len(), 4, "{:?}", bad.warnings);
+        let zero = parse("[orchestration]\nmax_fix_rounds = 0\nastra_model = \"\"\n", None);
+        assert_eq!((zero.config.orchestration.max_fix_rounds, zero.config.orchestration.astra_model.as_str()), (2, "gpt-6.3-astra"));
+    }
+
+    #[test]
+    fn patching_orchestration_keeps_comments_and_refuses_bad_values() {
+        let dir = std::env::temp_dir().join(format!("mine-orch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("settings.toml");
+        std::fs::write(&f, default_file()).unwrap();
+        let m = |j: serde_json::Value| j.as_object().unwrap().clone();
+        patch_section(&f, "orchestration", &m(serde_json::json!({"allow_carbon": true, "max_fix_rounds": 3, "astra_model": "gpt-6.4-astra"}))).unwrap();
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains("# 고치기 최대 횟수"), "comments kept");
+        let o = parse(&text, None).config.orchestration;
+        assert_eq!((o.allow_carbon, o.max_fix_rounds, o.astra_model.as_str()), (true, 3, "gpt-6.4-astra"));
+        assert!(patch_section(&f, "orchestration", &m(serde_json::json!({"max_fix_rounds": 9}))).is_err());
+        assert!(patch_section(&f, "orchestration", &m(serde_json::json!({"review": "carbon"}))).is_err());
+        assert!(patch_section(&f, "orchestration", &m(serde_json::json!({"who": "x"}))).is_err());
+        assert!(patch_section(&f, "orchestration", &m(serde_json::json!({"allow_carbon": "yes"}))).is_err());
+        let arr = dir.join("arr.toml");
+        std::fs::write(&arr, "[[orchestration]]\nreview = \"neon\"\n").unwrap();
+        assert!(patch_section(&arr, "orchestration", &m(serde_json::json!({"max_fix_rounds": 3}))).is_err(), "an array is not replaced");
+        assert_eq!(std::fs::read_to_string(&arr).unwrap(), "[[orchestration]]\nreview = \"neon\"\n");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text, "refused changes leave the file as it was");
+        // A file that already has a bad model: another bad one is still refused.
+        let bad = text.replace("astra_model = \"gpt-6.4-astra\"", "astra_model = \"bad model\"");
+        std::fs::write(&f, &bad).unwrap();
+        assert!(patch_section(&f, "orchestration", &m(serde_json::json!({"astra_model": "another bad model"}))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -802,5 +1138,28 @@ mod tests {
         assert!(f.is_file());
         assert!(l.warnings.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_never_lays_a_change_over_an_empty_or_missing_read() {
+        let dir = std::env::temp_dir().join(format!("nook-cfg-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.toml");
+        // Empty (an editor halfway through saving): refused, left as it is.
+        std::fs::write(&file, "").unwrap();
+        let mut v = serde_json::Map::new();
+        v.insert("cursor_blink".into(), serde_json::Value::Bool(false));
+        assert!(patch_section(&file, "terminal", &v).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        // Not there at all: the default file with the change.
+        std::fs::remove_file(&file).unwrap();
+        patch_section(&file, "terminal", &v).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("cursor_blink = false"), "{text}");
+        // No temp files left behind.
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

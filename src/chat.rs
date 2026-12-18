@@ -11,8 +11,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// A line longer than this is dropped (a runaway tool output must not fill memory).
-const MAX_LINE: usize = 4 << 20;
+/// A line longer than this is dropped (a runaway tool output must not fill memory). Large: a permission question
+/// carries the whole file a tool is about to write, and a dropped one would leave the program waiting for an answer.
+const MAX_LINE: usize = 32 << 20;
 /// The end of stderr kept to say why a program stopped.
 const STDERR_TAIL: usize = 4096;
 

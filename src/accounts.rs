@@ -108,19 +108,50 @@ pub fn expand(s: &str) -> PathBuf {
     }
 }
 
-/// True if `a` and `b` are the same folder, also through junctions, short names or `.` segments when both exist.
+/// True if `a` and `b` are the same folder, also through junctions, short names or `.` segments (a folder not made
+/// yet is resolved through the deepest part of it that exists).
 pub fn same_folder(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => folder_id(&x) == folder_id(&y),
-        _ => folder_id(a) == folder_id(b),
+    resolved_id(a) == resolved_id(b)
+}
+
+/// True if one folder is inside the other (or they are the same), also through junctions and other spellings, and
+/// for a folder not made yet (its deepest existing part resolved).
+pub fn nested(a: &Path, b: &Path) -> bool {
+    let (x, y) = (resolved_id(a), resolved_id(b));
+    x == y || x.starts_with(&format!("{y}\\")) || y.starts_with(&format!("{x}\\"))
+}
+
+/// `folder_id` of `p` resolved on disk: `.`/`..` removed, the deepest part that exists resolved (junctions, short
+/// names, case), the rest appended as written; Windows' `\\?\` form taken off (it never matches a plain path).
+fn resolved_id(p: &Path) -> String {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur: &Path = &abs;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            let mut out = plain_path(&c);
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return folder_id(&out);
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return folder_id(&abs),
+        }
     }
 }
 
-/// True if one folder is inside the other (or they are the same).
-pub fn nested(a: &Path, b: &Path) -> bool {
-    let canon = |p: &Path| folder_id(&std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-    let (x, y) = (canon(a), canon(b));
-    x == y || x.starts_with(&format!("{y}\\")) || y.starts_with(&format!("{x}\\"))
+/// A path without Windows' `\\?\` (or `\\?\UNC\`) prefix.
+pub(crate) fn plain_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    PathBuf::from(s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\??\")).unwrap_or(&s))
 }
 
 /// Headroom's id for a folder: absolute, backslashes, no trailing separator, lower case.
@@ -343,6 +374,96 @@ pub fn launch_env(base: impl Iterator<Item = (String, String)>, chosen: &[&Accou
     env
 }
 
+/// Open PowerShell tabs follow the account picked later (user 12/11: switching at the top right should work like
+/// logging in again, not only for new tabs). Each workspace has a small file with the folder variable each tool
+/// should use; a command-lookup hook mine installs when a PowerShell tab starts (`SHELL_SETUP`) applies it right
+/// before `claude` or `codex` runs. A program already running keeps the account it started with.
+pub const LIVE_VAR: &str = "MINE_ACCOUNTS";
+
+/// `data\accounts\live\<workspace>.json`, the id spelled so that different ids never share a file on Windows'
+/// case-insensitive disk: a capital becomes `^` + the letter, anything but a lowercase letter, digit or `-` becomes
+/// `~` + its code (Astra 12/12: `Team`/`team`, and a hash had collisions).
+pub fn live_file(ws: &str) -> PathBuf {
+    let mut name = String::new();
+    for c in ws.chars() {
+        match c {
+            'a'..='z' | '0'..='9' | '-' => name.push(c),
+            'A'..='Z' => {
+                name.push('^');
+                name.push(c.to_ascii_lowercase());
+            }
+            _ => name.push_str(&format!("~{:x}~", c as u32)),
+        }
+    }
+    if name.is_empty() {
+        name.push('~');
+    }
+    crate::paths::data_dir().join("accounts").join("live").join(format!("{name}.json"))
+}
+
+/// Records in the workspace's file the variable each of `chosen` sets: its folder, or "" for the tool's default
+/// folder (the variable removed). Other tools' entries stay. Written whole and renamed, so a shell never reads half.
+pub fn write_live(path: &Path, chosen: &[&Account]) -> std::io::Result<()> {
+    // A file that cannot be read now (held by a shell) is not an empty one: its other tool's entry must stay.
+    let mut tries = 0;
+    let text = loop {
+        match std::fs::read_to_string(path) {
+            Ok(t) => break t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break String::new(),
+            Err(_) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    // A byte-order mark (the file saved by an editor) is not a reason to drop the other tool's entry.
+    let mut map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    for a in chosen {
+        let dir = if a.is_default { String::new() } else { a.dir.display().to_string() };
+        map.insert(a.vendor.env_var().to_string(), serde_json::Value::String(dir));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::Value::Object(map).to_string())?;
+    // A shell reading the file at that moment holds it open without delete sharing: try again shortly.
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&tmp, path) {
+            Err(_) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Run at the start of every PowerShell tab (`-NoExit -Command`, after the user's profile). It hooks PowerShell's
+/// command lookup (`PreCommandLookupAction`, chained after one the profile set): when the name being looked up is
+/// `claude` or `codex` (also `claude.exe`, a path, or an alias of that name), the folder variable is taken from the
+/// workspace's file (`MINE_ACCOUNTS`; a tool missing from it keeps what the tab has) before PowerShell finds and runs
+/// the command itself. Nothing wraps the program, so arguments, pipelines, `$?` and exit codes are the program's
+/// own (Astra 12/12: a wrapper function changed all four), and the user's own alias or function still runs. The
+/// prompt and PSReadLine are left alone (see shell.rs). Single quotes only: it goes through a command line.
+pub const SHELL_SETUP: &str = concat!(
+    "function global:__mine_env { param($v) $f = $env:MINE_ACCOUNTS; ",
+    "if (-not $f -or -not (Test-Path -LiteralPath $f)) { return }; ",
+    "try { $j = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return }; ",
+    "$p = $j.PSObject.Properties[$v]; if (-not $p) { return }; ",
+    "if ($p.Value) { Set-Item -LiteralPath ('env:' + $v) -Value $p.Value } ",
+    "else { Remove-Item -LiteralPath ('env:' + $v) -ErrorAction SilentlyContinue } }; ",
+    "$global:__mine_prev = $ExecutionContext.InvokeCommand.PreCommandLookupAction; ",
+    "$ExecutionContext.InvokeCommand.PreCommandLookupAction = { param($n, $e) ",
+    "try { $b = [IO.Path]::GetFileName($n) } catch { $b = '' }; ",
+    "if ($b -match '^claude(\\.(exe|cmd|bat|ps1|com))?$') { __mine_env 'CLAUDE_CONFIG_DIR' } ",
+    "elseif ($b -match '^codex(\\.(exe|cmd|bat|ps1|com))?$') { __mine_env 'CODEX_HOME' }; ",
+    "if ($global:__mine_prev) { $global:__mine_prev.Invoke($n, $e) } }",
+);
+
 /// Variables that make the tools ignore the folder login altogether (worth a warning).
 pub fn overriding_keys(env: impl Iterator<Item = (String, String)>) -> Vec<String> {
     const KEYS: [&str; 4] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"];
@@ -355,6 +476,39 @@ pub fn overriding_keys(env: impl Iterator<Item = (String, String)>) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_file_keeps_other_tools_and_writes_default_as_empty() {
+        let dir = std::env::temp_dir().join(format!("mine-live-{}", std::process::id()));
+        let path = dir.join("ws.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = Account { vendor: Vendor::Claude, name: "w".into(), dir: PathBuf::from("D:/acc/claude-w"), is_default: false };
+        let codex = Account { vendor: Vendor::Codex, name: "default".into(), dir: PathBuf::from("C:/u/.codex"), is_default: true };
+        write_live(&path, &[&work, &codex]).unwrap();
+        let def = Account { vendor: Vendor::Claude, name: "default".into(), dir: PathBuf::from("C:/u/.claude"), is_default: true };
+        write_live(&path, &[&def]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["CLAUDE_CONFIG_DIR"], "", "default folder: variable removed");
+        assert_eq!(v["CODEX_HOME"], "", "codex entry kept");
+        assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(live_file("a/b").file_name().unwrap().to_string_lossy(), "a~2f~b.json");
+    }
+
+    #[test]
+    fn live_files_differ_by_case() {
+        let name = |s: &str| live_file(s).file_name().unwrap().to_string_lossy().to_lowercase();
+        // Compared lowercased: what Windows would treat as the same file.
+        assert_ne!(name("Team"), name("team"));
+        assert_ne!(name("AbcDEFgHiJklMNo"), name("ABcdeFGhijklmNO"));
+        assert_ne!(name("a/b"), name("a_b"));
+        assert_eq!(name("ws-1"), "ws-1.json");
+    }
+
+    #[test]
+    fn shell_setup_has_no_double_quotes() {
+        assert!(!SHELL_SETUP.contains('"'), "it is passed inside a quoted command-line argument");
+    }
 
     #[test]
     fn missing_file_means_one_default_each() {

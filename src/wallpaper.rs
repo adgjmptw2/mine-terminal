@@ -89,18 +89,32 @@ pub fn stage(src: &Path, data_dir: &Path) -> Result<&'static str, String> {
         return Err(format!("그림이 너무 큽니다 ({} MB, 10 MB까지)", len / (1024 * 1024)));
     }
     let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
-    let name = match kind(&bytes) {
+    stage_bytes(&bytes, data_dir)
+}
+
+/// `stage` for a picture already read (mine-native reads it once, decodes those bytes, then stages them).
+pub fn stage_bytes(bytes: &[u8], data_dir: &Path) -> Result<&'static str, String> {
+    stage_bytes_as(bytes, data_dir, TMP)
+}
+
+/// `stage_bytes` into a file of the caller's own (`tmp`, in `data_dir`): requests running side by side never share
+/// one. `install_from` puts it in place.
+pub fn stage_bytes_as(bytes: &[u8], data_dir: &Path, tmp: &str) -> Result<&'static str, String> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("그림이 너무 큽니다 ({} MB, 10 MB까지)", bytes.len() / (1024 * 1024)));
+    }
+    let name = match kind(bytes) {
         Some("png") => NAMES[0],
         Some("jpg") => NAMES[1],
         Some("webp") => NAMES[2],
         _ => return Err("PNG, JPEG, WebP 그림만 됩니다".into()),
     };
-    let (w, h) = dims(&bytes).ok_or("그림 크기를 읽지 못했습니다")?;
+    let (w, h) = dims(bytes).ok_or("그림 크기를 읽지 못했습니다")?;
     if w == 0 || h == 0 || w as u64 * h as u64 > MAX_PIXELS {
         return Err(format!("그림이 너무 큽니다 ({w}×{h}, 5120×2880까지)"));
     }
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-    std::fs::write(data_dir.join(TMP), &bytes).map_err(|e| e.to_string())?;
+    std::fs::write(data_dir.join(tmp), bytes).map_err(|e| e.to_string())?;
     Ok(name)
 }
 
@@ -125,7 +139,12 @@ pub fn desktop() -> Option<std::path::PathBuf> {
 /// Puts the staged picture in place as `name`, then removes an earlier picture of another type. A failed rename
 /// leaves the earlier picture as it was.
 pub fn install(name: &str, data_dir: &Path) -> Result<(), String> {
-    std::fs::rename(data_dir.join(TMP), data_dir.join(name)).map_err(|e| e.to_string())?;
+    install_from(TMP, name, data_dir)
+}
+
+/// `install` from a staged file of the caller's own (`stage_bytes_as`).
+pub fn install_from(tmp: &str, name: &str, data_dir: &Path) -> Result<(), String> {
+    std::fs::rename(data_dir.join(tmp), data_dir.join(name)).map_err(|e| e.to_string())?;
     for n in NAMES.iter().filter(|n| **n != name) {
         let _ = std::fs::remove_file(data_dir.join(n));
     }
