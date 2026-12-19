@@ -2,7 +2,7 @@
 # in D:\ERCraft-work\agy-review\out\20261211-171401-neon-xhigh.md). Its own workspace so the current mine is untouched.
 [package]
 name = "mine-native"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 publish = false

@@ -196,6 +196,11 @@ pub fn hwnd_of(window: &Window) -> Option<*mut std::ffi::c_void> {
     }
 }
 
+/// build.rs's resource writer, for its unit tests.
+#[cfg(test)]
+#[path = "../build/rsrc.rs"]
+mod rsrc;
+
 #[cfg(test)]
 mod data_arg_tests {
     #[test]

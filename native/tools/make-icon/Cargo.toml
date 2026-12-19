@@ -1,0 +1,14 @@
+# Writes native/assets/mine.ico from the two drawings in native/assets/icon/ (run once after changing them; build.rs
+# only reads the .ico). Its own workspace, not part of mine-native's build.
+[package]
+name = "make-icon"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The same resvg as gpui's (already in the cargo cache); shapes only, no text or raster images.
+resvg = { version = "0.49", default-features = false }

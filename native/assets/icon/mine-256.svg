@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Seamless outer outline (ears + squishy mochi head) -->
+  <g fill="#182236" stroke="#182236" stroke-width="20" stroke-linejoin="round">
+    <ellipse cx="78" cy="66" rx="28" ry="44" transform="rotate(-14 78 66)"/>
+    <ellipse cx="178" cy="66" rx="28" ry="44" transform="rotate(14 178 66)"/>
+    <path d="M 128 74 C 192 74 230 104 230 154 C 230 208 194 234 128 234 C 62 234 26 208 26 154 C 26 104 64 74 128 74 Z"/>
+  </g>
+  <!-- Seamless pastel-blue body fill -->
+  <g fill="#9fcafc">
+    <ellipse cx="78" cy="66" rx="28" ry="44" transform="rotate(-14 78 66)"/>
+    <ellipse cx="178" cy="66" rx="28" ry="44" transform="rotate(14 178 66)"/>
+    <path d="M 128 74 C 192 74 230 104 230 154 C 230 208 194 234 128 234 C 62 234 26 208 26 154 C 26 104 64 74 128 74 Z"/>
+  </g>
+  <!-- Soft lower cel-shadow and forehead gloss -->
+  <path d="M 36 174 C 46 214 82 230 128 230 C 174 230 210 214 220 174 C 198 202 168 214 128 214 C 88 214 58 202 36 174 Z" fill="#7cb5f7"/>
+  <ellipse cx="116" cy="96" rx="28" ry="11" transform="rotate(-6 116 96)" fill="#d7ebff"/>
+  <circle cx="154" cy="94" r="6" fill="#d7ebff"/>
+  <!-- Inner ear blush -->
+  <ellipse cx="78" cy="58" rx="13" ry="20" transform="rotate(-14 78 58)" fill="#ffd0dc"/>
+  <ellipse cx="178" cy="58" rx="13" ry="20" transform="rotate(14 178 58)" fill="#ffd0dc"/>
+  <!-- Rosy cheeks -->
+  <ellipse cx="66" cy="176" rx="18" ry="11" fill="#ff9fb8"/>
+  <ellipse cx="190" cy="176" rx="18" ry="11" fill="#ff9fb8"/>
+  <!-- Winking ">" left eye, glossy anime right eye, "_" smile -->
+  <path d="M 70 134 L 96 149 L 70 164" fill="none" stroke="#182236" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <ellipse cx="172" cy="149" rx="15" ry="18" fill="#182236"/>
+  <circle cx="167" cy="142" r="6" fill="#ffffff"/>
+  <circle cx="178" cy="156" r="3" fill="#ffffff"/>
+  <path d="M 114 170 Q 128 180 142 170" fill="none" stroke="#182236" stroke-width="9" stroke-linecap="round"/>
+  <!-- Corner sparkle -->
+  <path d="M 224 29 Q 225 43 239 44 Q 225 45 224 59 Q 223 45 209 44 Q 223 43 224 29 Z" fill="#ffe08a" stroke="#182236" stroke-width="4" stroke-linejoin="round"/>
+</svg>

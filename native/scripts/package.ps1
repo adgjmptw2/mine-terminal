@@ -136,6 +136,58 @@ try {
     }
   }
 
+  # Both exes carry build.rs's resources: the app icon (group 1, which gpui loads; 16 and 256 px) and the manifest.
+  if (-not ('MineRsrc' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class MineRsrc {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr LoadLibraryExW(string f, IntPtr h, uint flags);
+  [DllImport("kernel32.dll")] public static extern bool FreeLibrary(IntPtr m);
+  [DllImport("kernel32.dll")] public static extern IntPtr FindResourceW(IntPtr m, IntPtr name, IntPtr type);
+  [DllImport("kernel32.dll")] public static extern uint SizeofResource(IntPtr m, IntPtr r);
+  [DllImport("kernel32.dll")] public static extern IntPtr LoadResource(IntPtr m, IntPtr r);
+  [DllImport("kernel32.dll")] public static extern IntPtr LockResource(IntPtr g);
+  [DllImport("user32.dll")] public static extern IntPtr LoadImageW(IntPtr m, IntPtr name, uint type, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
+}
+'@
+  }
+  foreach ($b in $builds) {
+    $m = [MineRsrc]::LoadLibraryExW($b.Exe, [IntPtr]::Zero, 0x22) # LOAD_LIBRARY_AS_DATAFILE | AS_IMAGE_RESOURCE
+    if ($m -eq [IntPtr]::Zero) { throw "$($b.Name): could not open its resources" }
+    try {
+      $read = {
+        param([int] $type)
+        $r = [MineRsrc]::FindResourceW($m, [IntPtr]1, [IntPtr]$type)
+        if ($r -eq [IntPtr]::Zero) { return $null }
+        $n = [MineRsrc]::SizeofResource($m, $r)
+        $bytes = [byte[]]::new($n)
+        [Runtime.InteropServices.Marshal]::Copy([MineRsrc]::LockResource([MineRsrc]::LoadResource($m, $r)), $bytes, 0, $n)
+        , $bytes
+      }
+      # The group's own entries (Windows would scale one image to any size asked): 6-byte header, 14 bytes each.
+      $group = & $read 14
+      if (-not $group -or $group.Length -lt 6) { throw "$($b.Name): no icon group 1" }
+      # Square images only (width byte = height byte).
+      $sizes = foreach ($i in 0..([BitConverter]::ToUInt16($group, 4) - 1)) {
+        $w = $group[6 + 14 * $i]
+        if ($w -eq $group[7 + 14 * $i]) { if ($w -eq 0) { 256 } else { $w } }
+      }
+      foreach ($px in 16, 20, 24, 32, 48, 256) {
+        if ($sizes -notcontains $px) { throw "$($b.Name): the icon has no $px px image ($($sizes -join ', '))" }
+        $h = [MineRsrc]::LoadImageW($m, [IntPtr]1, 1, $px, $px, 0) # IMAGE_ICON
+        if ($h -eq [IntPtr]::Zero) { throw "$($b.Name): the $px px icon does not load" }
+        [void][MineRsrc]::DestroyIcon($h)
+      }
+      $bytes = & $read 24
+      if (-not $bytes) { throw "$($b.Name): no manifest" }
+      $xml = [Text.Encoding]::UTF8.GetString($bytes)
+      foreach ($w in 'permonitorv2', 'SegmentHeap', '6595b64144ccf1df') {
+        if (-not $xml.Contains($w)) { throw "$($b.Name): the manifest has no $w" }
+      }
+    } finally { [void][MineRsrc]::FreeLibrary($m) }
+  }
+
   $licenses = Join-Path $work 'THIRD-PARTY-LICENSES.txt'
   $crates = Write-Licenses $licenses
   $want = @('mine-native.exe', 'THIRD-PARTY-LICENSES.txt') + $common.Keys | Sort-Object
