@@ -181,6 +181,13 @@ struct Follow {
     next_out: Instant,
 }
 
+impl Follow {
+    /// What was said about it is not true any more: another turn, or this one ended meanwhile ("아직 보고 있어").
+    fn late(&self) -> bool {
+        self.asked.0 != self.s.turn || self.asked.1 && !self.s.open
+    }
+}
+
 struct Room {
     path: PathBuf,
     run: String,
@@ -204,6 +211,8 @@ struct Kept {
     good: Option<(String, State, Instant)>,
     /// It used a tool: never asked again.
     stopped: bool,
+    /// The last look that came to anything found it signed in (a rest does not change it).
+    connected: bool,
     last_asked: Option<Instant>,
     asked: VecDeque<Instant>,
     count: u32,
@@ -211,7 +220,7 @@ struct Kept {
     rest_until: Option<Instant>,
 }
 
-static KEPT: Mutex<Kept> = Mutex::new(Kept { good: None, stopped: false, last_asked: None, asked: VecDeque::new(), count: 0, fails: 0, rest_until: None });
+static KEPT: Mutex<Kept> = Mutex::new(Kept { good: None, stopped: false, connected: false, last_asked: None, asked: VecDeque::new(), count: 0, fails: 0, rest_until: None });
 
 fn kept() -> std::sync::MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(|e| e.into_inner())
@@ -246,6 +255,7 @@ impl Room {
                     self.checking = false;
                     {
                         let mut k = kept();
+                        k.connected = matches!(st, State::Ready(_)) || st == State::Resting && k.connected;
                         k.good = matches!(st, State::Ready(_)).then(|| (self.model.clone(), st.clone(), Instant::now()));
                         k.rest_until = (st == State::Resting).then(|| Instant::now() + REST);
                     }
@@ -256,7 +266,9 @@ impl Room {
                 Ok(Cmd::Answer(session, r)) => {
                     // Judged by how things stand now.
                     self.read_log();
-                    self.follow_all();
+                    if self.on() {
+                        self.follow_all();
+                    }
                     self.answer(&session, r);
                 }
                 Ok(Cmd::Retry) => {
@@ -272,13 +284,13 @@ impl Room {
             }
             self.step();
         }
-        // What was already written for the room is not lost.
-        let ids: Vec<String> = self.follow.keys().cloned().collect();
-        for id in ids {
-            while let Some((who, say)) = self.follow.get_mut(&id).and_then(|f| f.out.pop_front()) {
-                self.say(&id, who, &say);
-            }
-        }
+        // Lines still waiting are dropped: nothing is written once the panel is closed.
+    }
+
+    /// OpenCode is connected: only then is anything written. Resting, it is all the same: the room goes on, only the
+    /// talk waits.
+    fn on(&self) -> bool {
+        matches!(self.state, State::Ready(_)) || self.state == State::Resting && kept().connected
     }
 
     fn set(&mut self, st: State) {
@@ -326,7 +338,7 @@ impl Room {
         for id in gone {
             // Its Claude Code ended: the room is not left "at work".
             let Some(mut f) = self.follow.remove(&id) else { continue };
-            if !matches!(self.state, State::Ready(_) | State::Resting) {
+            if !self.on() {
                 // Nothing is written now: closed when it is connected again.
                 self.sweep = Some(Instant::now());
                 continue;
@@ -334,7 +346,8 @@ impl Room {
             if !self.mine(&id) {
                 continue;
             }
-            // Its last words first.
+            // Its last words first, wherever its log is by now.
+            f.looked = None;
             self.follow_one(&mut f);
             if f.begun && !f.over {
                 for s in &f.s.steps {
@@ -431,8 +444,7 @@ impl Room {
             crate::log("talk: OpenCode used a tool; not asked again");
             self.set(State::Unsafe);
         }
-        // Resting, it is connected all the same: the room goes on, only the talk waits.
-        if !matches!(self.state, State::Ready(_) | State::Resting) {
+        if !self.on() {
             return;
         }
         if self.sweep.is_some_and(|t| Instant::now() >= t) {
@@ -514,6 +526,19 @@ impl Room {
     }
 
     fn follow_one(&self, f: &mut Follow) {
+        self.catch_up(f);
+        // Lines still waiting to appear that are not true any more; and nothing at all is said about a turn the user
+        // stopped, whatever it left running comes back with.
+        if f.late() || f.s.cut {
+            f.out.clear();
+        }
+        if f.s.cut {
+            f.due = None;
+        }
+    }
+
+    /// What the session's log says that the room does not.
+    fn catch_up(&self, f: &mut Follow) {
         if f.log.is_none() {
             let all = f.looked.is_none_or(|t| t.elapsed() >= LOOK_AGAIN);
             if all {
@@ -548,7 +573,6 @@ impl Room {
             for a in f.s.take(&v) {
                 match a {
                     Act::Asked => {
-                        f.out.clear();
                         if !self.told.get(&f.live.session).is_some_and(|t| t.turns.contains(&f.s.turn)) {
                             self.asked_line(f);
                         }
@@ -560,10 +584,6 @@ impl Room {
                         f.due = Some(soon);
                     }
                     Act::Over => {
-                        // Lines still waiting that speak of it as going on.
-                        if f.asked.1 {
-                            f.out.clear();
-                        }
                         if f.s.steps.is_empty() && !f.over {
                             self.done_line(f);
                         }
@@ -573,8 +593,6 @@ impl Room {
                         if !f.over {
                             self.done_line(f);
                         }
-                        f.due = None;
-                        f.out.clear();
                     }
                 }
             }
@@ -687,13 +705,12 @@ impl Room {
         self.asking = false;
         let now = Instant::now();
         kept().last_asked = Some(now);
+        let on = self.on();
         if let Some(f) = self.follow.get_mut(session) {
             f.talked = Some(now);
-            // "아직 보고 있어" about a turn that ended meanwhile is not true any more.
-            let late = f.asked.0 != f.s.turn || f.asked.1 && !f.s.open;
             match &r {
                 _ if f.s.cut => f.s.shown(),
-                Ok(lines) if !late => {
+                Ok(lines) if on && !f.late() => {
                     f.s.shown();
                     f.out.extend(lines.iter().cloned());
                 }
@@ -708,6 +725,10 @@ impl Room {
                     f.due = Some(now);
                 }
             }
+        }
+        if !on && r != Err(Fail::Tool) {
+            // Not connected any more, or being looked at: what that finds counts.
+            return;
         }
         let why = match r {
             Ok(_) => {
@@ -755,16 +776,19 @@ struct Ran {
 impl Ran {
     /// It did not know one of the newer flags, and so did nothing at all (no line of its own was printed).
     fn refused(&self) -> bool {
-        let all = format!("{}{}", self.out, self.err).to_lowercase();
-        !self.ok
-            && !tm::printed(&self.out).any
-            && ["unrecognized flag", "unknown argument", "unknown option"].iter().any(|w| all.contains(w))
-            && ["standalone", "archived"].iter().any(|w| all.contains(w))
+        // The complaint itself names it (the help printed with a complaint about another flag names them all).
+        let ours = |l: &str| {
+            let l = l.to_lowercase();
+            ["unrecognized flag", "unknown argument", "unknown option"].iter().any(|w| l.contains(w)) && ["standalone", "archived"].iter().any(|w| l.contains(w))
+        };
+        !self.ok && !tm::printed(&self.out).any && self.out.lines().chain(self.err.lines()).any(ours)
     }
 }
 
 enum RunFail {
     Stopped,
+    /// It used a tool, and was ended for it.
+    Tool,
     Missing,
     Late,
     Io(String),
@@ -841,7 +865,9 @@ fn run(args: &str, input: &str, wait: Duration, stop: &AtomicBool) -> Result<Ran
         });
         rx
     }
-    // A tool used is seen as it is told, whether or not an answer comes after it.
+    // A tool used is seen as it is told, whether or not an answer comes after it, and ends it.
+    let tool = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&tool);
     let (tx, out) = channel();
     let stdout = child.stdout.take();
     std::thread::spawn(move || {
@@ -856,6 +882,7 @@ fn run(args: &str, input: &str, wait: Duration, stop: &AtomicBool) -> Result<Ran
                 }
                 if tm::printed(&String::from_utf8_lossy(&buf[at..])).tool {
                     kept().stopped = true;
+                    seen.store(true, Ordering::Release);
                 }
             }
         }
@@ -881,6 +908,10 @@ fn run(args: &str, input: &str, wait: Duration, stop: &AtomicBool) -> Result<Ran
                 over(&mut child);
                 return Err(io(e));
             }
+        }
+        if tool.load(Ordering::Acquire) {
+            over(&mut child);
+            return Err(RunFail::Tool);
         }
         if stop.load(Ordering::Acquire) {
             over(&mut child);
@@ -942,6 +973,7 @@ fn ask(model: &str, facts: &str, recent: &VecDeque<(String, String)>, stop: &Ato
     let args = format!("run -m {model} --agent mine-chat --format json --title mine-chat");
     let r = run_any(&args, "--standalone --archived", facts, paced(ANSWER_WAIT), stop).map_err(|e| match e {
         RunFail::Stopped => Fail::Stopped,
+        RunFail::Tool => Fail::Tool,
         RunFail::Missing => Fail::SignIn,
         RunFail::Late => Fail::Other("no answer in time".into()),
         RunFail::Io(e) => Fail::Other(e),
@@ -986,6 +1018,7 @@ mod tests {
         assert!(!ran(true, "", "Unrecognized flag: --standalone"));
         assert!(!ran(false, "", "Unrecognized flag: --agent in command opencode run"));
         assert!(!ran(false, r#"{"type":"error","error":{"message":"unknown option: --standalone"}}"#, ""), "it had begun");
+        assert!(!ran(false, "FLAGS\n  --standalone  Run alone", "Unrecognized flag: --agent"), "the help names it, not the complaint");
         assert!(!ran(false, "", "network error"));
     }
 

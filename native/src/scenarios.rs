@@ -2159,6 +2159,15 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     let ask = |id: &str, s: &str| json!({"type": "user", "uuid": id, "origin": {"kind": "human"}, "message": {"content": s}});
     let says = |s: &str| json!({"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": s}]}});
 
+    // Never seen signed in and not answering: nothing is written.
+    set("down");
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
+    smoke::check(until(cx, 8000, || st(cx).talk == State::Resting).await, format!("not answering: {:?}", st(cx).talk));
+    add(ask("u00", "연결되기 전의 일"));
+    wait(cx, 2500).await;
+    smoke::check(written().is_empty(), format!("written before it was ever connected: {:?}", written()));
+    set("out");
+    act(cx, ws, |w, _, cx| w.pipe_talk_again(cx));
     // Signed out: said so, with what to do; what Claude does meanwhile is not written anywhere.
     act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
     smoke::check(st(cx).talking, "the panel opened without its talk");
@@ -2235,6 +2244,10 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     add(json!({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}}));
     smoke::check(until(cx, 5000, || st(cx).rows.first().is_some_and(|r| r.3 == "끝")).await, "a stopped turn stays at work");
     wait(cx, 2000).await;
+    // Nor when what it had left running comes back.
+    add(json!({"type": "user", "message": {"content": "<task-notification>\n<tool-use-id>t9</tool-use-id>\n<status>completed</status>\n</task-notification>"}}));
+    add(says("뒤에서 돌던 일이 끝났어요"));
+    wait(cx, 2500).await;
     smoke::check(runs().len() == n, "talked about a turn the user stopped");
     // Closed: nothing is followed or asked, whatever Claude does.
     act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(false), win, cx));
@@ -2277,6 +2290,8 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
     smoke::check(until(cx, 12000, || st(cx).talk == State::Unsafe).await, format!("a tool was used: {:?}", st(cx).talk));
     smoke::check(!written().iter().any(|v| v["by"] == "opencode"), "lines of an answer that used a tool");
+    wait(cx, 3500).await;
+    smoke::check(!called().iter().any(|c| c["survived"] == true), "it worked on after it used a tool");
     let n = runs().len();
     act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(false), win, cx));
     act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));

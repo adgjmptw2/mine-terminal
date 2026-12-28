@@ -71,7 +71,7 @@ pub fn scrub(s: &str) -> String {
             (r"(?i)\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abprs])[-_][A-Za-z0-9_\-]{8,}", "[가림]"),
             (r"\b(?:npm|hf|pat|key)_[A-Za-z0-9]{20,}", "[가림]"),
             (r"\b(?:AKIA|ASIA|AIza|ya29\.|eyJ)[A-Za-z0-9_\-.]{12,}", "[가림]"),
-            (r#"(?i)\bauthorization["']?\s*[:=]\s*["']?\S+(?:\s+\S+)?"#, "[가림]"),
+            (r#"(?i)\bauthorization["']?\s*[:=]\s*["']?(?:(?:bearer|basic|digest|token|negotiate|apikey)\s+)?\S+"#, "[가림]"),
             (r"(?i)\bbearer\s+\S+", "[가림]"),
             (r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "[메일]"),
             // The user's name in a path.
@@ -86,24 +86,27 @@ pub fn scrub(s: &str) -> String {
         .map(|(re, to)| (Regex::new(&re.replace(r"\b", r"(?-u:\b)")).unwrap(), to))
         .collect()
     });
-    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?i)((?:pass(?:word|wd|phrase)?|pwd|secret|token|credential|api[ _-]?key|비밀번호|비번|암호|토큰|인증 ?키|API ?키)["']?(?:\s*(?:은|는|이|가)|\s+is)?)(\s*[:=]\s*|\s+)("[^"\n]*"|'[^'\n]*'|[^\s"',]+)"#,
-        )
-        .unwrap()
-    });
+    // A name for a secret, and up to a few words after it ("secret key", "비밀번호 확인 값").
+    const NAME: &str = r#"(?:pass(?:word|wd|phrase)?|pwd|secret|token|credential|api[ _-]?key|비밀번호|비번|암호|토큰|인증 ?키|API ?키)"#;
+    const VALUE: &str = r#"(?:"[^"\n]*"|'[^'\n]*'|[^\s"',]+)"#;
+    // Said with ":" or "=": whatever follows, with the names that may stand before it ("비밀번호: 토큰: x").
+    static SET: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)({NAME}[^\n:=]{{0,24}}?\s*[:=]\s*)(?:["']?[\w-]{{1,24}}["']?\s*[:=]\s*)*{VALUE}"#)).unwrap());
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)({NAME}["']?(?:\s*(?:은|는|이|가)|\s+is)?)(\s+)({VALUE})"#)).unwrap());
     static RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_=\-]{24,}").unwrap());
-    let mut out = s.to_string();
+    // Names first: a rule below that takes the word after its own could take a name away from its value.
+    let mut out = SET.replace_all(s, "${1}[가림]").into_owned();
+    // After "비밀번호는" or "password is" any word in Latin letters; else only what looks like a password ("비밀번호 찾기
+    // 화면" and "token refresh" are ordinary words).
+    out = NAMED
+        .replace_all(&out, |c: &regex::Captures| {
+            let v = &c[3];
+            let named = (c[1].ends_with(['은', '는', '이', '가']) || c[1].to_lowercase().ends_with(" is")) && v.starts_with(|x: char| x.is_ascii_alphanumeric());
+            if named || v.contains(|x: char| x.is_ascii_digit() || "!@#$%^&*\"'".contains(x)) { format!("{}{}[가림]", &c[1], &c[2]) } else { c[0].to_string() }
+        })
+        .into_owned();
     for (re, to) in RULES.iter() {
         out = re.replace_all(&out, *to).into_owned();
     }
-    // What a password or a token is said to be: after ":" or "=" anything; after "비밀번호는" or "password is" any word
-    // in Latin letters; else only what looks like one ("비밀번호 찾기 화면" and "token refresh" are ordinary words).
-    let out = NAMED.replace_all(&out, |c: &regex::Captures| {
-        let (sep, v) = (&c[2], &c[3]);
-        let named = (c[1].ends_with(['은', '는', '이', '가']) || c[1].to_lowercase().ends_with(" is")) && v.starts_with(|x: char| x.is_ascii_alphanumeric());
-        if sep.contains([':', '=']) || named || v.contains(|x: char| x.is_ascii_digit() || "!@#$%^&*\"'".contains(x)) { format!("{}{sep}[가림]", &c[1]) } else { c[0].to_string() }
-    });
     // A long run of letters and digits mixed (a hash, a token); a long plain word or a path stays.
     RUN.replace_all(&out, |c: &regex::Captures| {
         let t = &c[0];
@@ -821,6 +824,14 @@ mod tests {
             ("password: \"p4ss word\"", "p4ss"),
             ("Authorization: Bearer abc.def", "abc.def"),
             ("Authorization: Basic YWJj", "YWJj"),
+            ("Authorization: abc\npassword: banana", "banana"),
+            ("Authorization: abc password: banana", "banana"),
+            ("Authorization: Bearer abc password is banana", "banana"),
+            ("bearer password: banana", "banana"),
+            ("secret key: banana", "banana"),
+            ("비밀번호 토큰: banana", "banana"),
+            ("비밀번호: 토큰: banana", "banana"),
+            ("{\"password\": \"ba nana\"}", "nana"),
             ("메일 someone.x@example.co.kr 로", "someone"),
             (r"C:\Users\hong\dev\app 폴더", "hong"),
             ("/home/hong/app", "hong"),

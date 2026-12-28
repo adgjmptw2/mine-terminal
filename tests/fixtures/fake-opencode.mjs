@@ -3,7 +3,8 @@
 //   out      not signed in
 //   old      signed in, an older OpenCode: refuses --standalone and --archived
 //   garbage  signed in, answers with no lines in it
-//   tool     signed in, uses a tool before it answers
+//   down     ends badly whatever it is asked
+//   tool     signed in, uses a tool, and works on for 3 s before it answers (then "survived" is in the log)
 //   ok       signed in, answers (anything else)
 // FAKE_OPENCODE_LOG: every call is appended there as {args, input, locked} (locked: its folder's opencode.json gives
 // the agent no tool).
@@ -33,13 +34,21 @@ if (mode === "old" && args.some((a) => a === "--standalone" || a === "--archived
   console.error("ERROR\n  Unrecognized flag: --standalone in command opencode");
   process.exit(1);
 }
+if (mode === "down") {
+  console.error("something broke");
+  process.exit(1);
+}
 if (args[0] === "auth") {
   console.log(mode === "out" ? "No authenticated integrations" : "OpenCode     Personal                    stored");
 } else if (args[0] === "models") {
   console.log("anthropic/claude-opus-5-6\nopencode/deepseek-v4.1-flash-free\nopencode-go/deepseek-v4.1-flash");
 } else if (args[0] === "run") {
   say({ type: "step_start", part: { type: "step-start" } });
-  if (mode === "tool") say({ type: "tool_use", part: { type: "tool", tool: "shell", state: { status: "completed" } } });
+  if (mode === "tool") {
+    say({ type: "tool_use", part: { type: "tool", tool: "shell", state: { status: "completed" } } });
+    await new Promise((r) => setTimeout(r, 3000));
+    fs.appendFileSync(process.env.FAKE_OPENCODE_LOG, JSON.stringify({ survived: true, args: [] }) + "\n");
+  }
   const n = fs.readFileSync(process.env.FAKE_OPENCODE_LOG, "utf8").split("\n").length;
   const lines = [
     { actor: "claude", say: `요청한 건 정리됐어 ${n}` },
