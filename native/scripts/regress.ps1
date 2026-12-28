@@ -24,7 +24,7 @@ if ((Test-Path $ttf) -and -not (Test-Path (Join-Path $fontDir 'PretendardVariabl
   New-Item -ItemType Directory -Force $fontDir | Out-Null; Copy-Item $ttf $fontDir
 }
 # branch: the smoke makes its own repository under NOOK_SMOKE_BRANCH_ROOT, outside D:\nook (whose .git would answer).
-$all = 'echo', 'ime', 'latency', 'flood', 'exit', 'tabs', 'procmon', 'branch', 'churn', 'stream', 'mem', 'ui', 'links', 'settings', 'workspaces-a', 'workspaces-b', 'agents', 'agent-fail', 'accounts', 'switch', 'shell-agent', 'chips', 'resets', 'themes', 'wallpaper', 'palette', 'settings-win', 'shots', 'chat', 'pipeline'
+$all = 'echo', 'ime', 'latency', 'flood', 'exit', 'tabs', 'procmon', 'branch', 'churn', 'stream', 'mem', 'ui', 'links', 'settings', 'workspaces-a', 'workspaces-b', 'agents', 'agent-fail', 'accounts', 'switch', 'shell-agent', 'chips', 'resets', 'themes', 'wallpaper', 'pane-look', 'palette', 'settings-win', 'shots', 'chat', 'pipeline'
 # The company build has no resets, shots or pipeline smokes; its own "company" checks what it leaves out.
 if ($Company) { $all = @($all | Where-Object { $_ -notin 'resets', 'shots', 'pipeline' }) + 'company' }
 # workspaces-a saves, workspaces-b starts again on the same data folder and checks what came back; the folder

@@ -325,9 +325,6 @@ pub fn resolve(t: &Theme, system_dark: bool) -> Resolved {
         ("--tile-fg-2", "--fg-2"),
         ("--tile-muted", "--muted"),
         ("--tile-accent", "--accent"),
-        ("--tile-chip-folder", "--chip-folder"),
-        ("--tile-chip-branch", "--chip-branch"),
-        ("--tile-chip-stat", "--chip-stat"),
     ] {
         v.insert(k.to_string(), g(from));
     }
@@ -389,9 +386,6 @@ pub struct Pal {
     pub tile_fg2: u32,
     pub tile_muted: u32,
     pub tile_accent: u32,
-    pub tile_chip_folder: u32,
-    pub tile_chip_branch: u32,
-    pub tile_chip_stat: u32,
 }
 
 impl Pal {
@@ -433,9 +427,6 @@ impl Pal {
             tile_fg2: v("--tile-fg-2"),
             tile_muted: v("--tile-muted"),
             tile_accent: v("--tile-accent"),
-            tile_chip_folder: v("--tile-chip-folder"),
-            tile_chip_branch: v("--tile-chip-branch"),
-            tile_chip_stat: v("--tile-chip-stat"),
         }
     }
 

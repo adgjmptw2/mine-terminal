@@ -61,6 +61,8 @@ pub const MAX_TABS: usize = 16;
 pub const MAX_PANES_PER_TAB: usize = 8;
 pub const MAX_LIVE: usize = 32;
 const HEAD_H: f32 = 32.;
+/// A pane card's corner radius (its head's top corners and the ring follow it: gpui clips to a rectangle only).
+const CARD_R: f32 = 16.;
 /// The chrome's font (assets.rs: Pretendard when it is there, else Segoe UI).
 fn ui_font() -> &'static str {
     crate::assets::ui_font()
@@ -623,6 +625,11 @@ impl Workspace {
 
     pub fn focused(&self) -> Option<PaneId> {
         self.active_tab().map(|t| t.focus)
+    }
+
+    /// The panes of the tab shown, in its layout's order (a smoke looks at each).
+    pub fn active_panes(&self) -> Vec<PaneId> {
+        self.active_tab().map_or_else(Vec::new, |t| t.root.pane_ids())
     }
 
     pub fn engine(&self, id: PaneId) -> Option<Arc<Engine>> {
@@ -1528,19 +1535,28 @@ impl Workspace {
 
 // ---- drawing ---------------------------------------------------------------------------------------------
 
-fn chip(text: String, color: u32, tint: f32) -> gpui::Div {
+/// A detail in a pane's head (folder, branch, account, CPU and memory): plain quiet text. As coloured pills, the same
+/// in every pane, they stood out more than the title and the ring.
+fn detail(text: String, color: u32) -> gpui::Div {
+    // The one a narrow pane has room for only in part ends in …, not in half a letter.
     div()
-        .flex_none()
+        .flex_shrink(1.)
+        .min_w_0()
         .h(px(20.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .rounded_full()
+        .px(px(3.))
+        .line_height(px(20.))
         .text_size(px(12.))
         .text_color(hex(color))
-        .bg(hex(color).opacity(tint))
+        .overflow_hidden()
         .whitespace_nowrap()
+        .text_ellipsis()
         .child(text)
+}
+
+/// The ring round the pane that takes the keys: clear while mine is in front, faint while another window is (where the
+/// typing goes stays known). None with a single pane.
+fn pane_ring(multi: bool, selected: bool, front: bool) -> Option<Hsla> {
+    (multi && selected).then(|| hex(c().tile_accent).opacity(if front { 0.9 } else { 0.35 }))
 }
 
 /// What a button does, under a resting pointer (mine's title= on the same buttons, word for word).
@@ -1589,8 +1605,11 @@ fn icon_button(id: impl Into<gpui::ElementId>, glyph: &'static str) -> gpui::Sta
 }
 
 impl Workspace {
-    fn render_card(&self, p: &Pane, multi: bool, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `selected`: the tab's focused pane; `front`: mine is the window in front (it takes the keys then).
+    fn render_card(&self, p: &Pane, multi: bool, selected: bool, front: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let id = p.id;
+        let focused = selected && front;
+        let ring = pane_ring(multi, selected, front);
         let cards = Rc::clone(&self.cards);
         let tab = p.tab;
         let group: SharedString = format!("card{id}").into();
@@ -1598,7 +1617,9 @@ impl Workspace {
         // In a narrow pane a chip that does not fit goes whole: the row wraps and only its first line shows (no chip cut
         // to a stub such as "M").
         let mut chips = div().flex().flex_wrap().h(px(20.)).flex_shrink(1.).min_w_0().gap(px(6.)).overflow_hidden();
-        // An agent's state first (mine's STATE_CHIP): asking stands out, finished is green, ended dim.
+        // An agent's state first (mine's STATE_CHIP): asking stands out, finished is green, ended dim. Beside the row, not
+        // in it: a long title in a narrow pane squeezed the row, and "확인 대기" with it, to nothing.
+        let mut state = None;
         if let Some((st, label)) = self.agent_shown(p.id) {
             use crate::agent_state::State;
             let (fg, bg, bold) = match st {
@@ -1611,7 +1632,7 @@ impl Workspace {
             if !label.is_empty() {
                 // 끝남: how long it took under a resting pointer (mine's state chip title).
                 let took = (st == State::Finished).then(|| crate::agent_state::format_duration(p.agent.as_ref().and_then(|a| a.last_duration))).filter(|t| !t.is_empty());
-                chips = chips.child(
+                state = Some(
                     div()
                         .id(("chip-state", id))
                         .when_some(took, |d, t| d.tooltip(hint_text(t)))
@@ -1636,34 +1657,31 @@ impl Workspace {
         if let Some(names) = self.pane_account_chip(p) {
             let name = |v| p.accounts.get(v).filter(|n| *n != "default").map_or_else(|| "기본".to_string(), accounts::display_name);
             let tip = format!("Claude {} · Codex {}", name(nook::accounts::Vendor::Claude), name(nook::accounts::Vendor::Codex));
-            chips = chips.child(chip(names, c().tile_accent, 0.16).id(("chip-acct", id)).tooltip(hint_text(tip)));
+            chips = chips.child(detail(names, c().tile_accent).id(("chip-acct", id)).tooltip(hint_text(tip)));
         }
         if let Some(f) = &p.folder {
             let tip = format!("시작 폴더 {}", p.dir.as_deref().unwrap_or(""));
-            chips = chips.child(chip(f.clone(), c().tile_chip_folder, 0.16).id(("chip-folder", id)).tooltip(hint_text(tip)));
+            chips = chips.child(detail(f.clone(), c().tile_fg2).id(("chip-folder", id)).tooltip(hint_text(tip)));
         }
         if let Some(b) = &p.branch {
-            chips = chips.child(chip(b.clone(), c().tile_chip_branch, 0.16).id(("chip-branch", id)).tooltip(hint_text(format!("브랜치 {b}"))));
+            chips = chips.child(detail(b.clone(), c().tile_fg2).id(("chip-branch", id)).tooltip(hint_text(format!("브랜치 {b}"))));
         }
         if let Some((cpu, mem)) = &p.stat {
             let text = match cpu {
                 Some(c) => format!("{c} · {mem}"),
                 None => mem.clone(),
             };
-            chips = chips.child(chip(text, c().tile_chip_stat, 0.12).id(("chip-stat", id)).tooltip(hint("이 칸의 셸과 그 아래 프로세스 (CPU는 PC 전체 기준)")));
+            chips = chips.child(detail(text, c().tile_muted).id(("chip-stat", id)).tooltip(hint("이 칸의 셸과 그 아래 프로세스 (CPU는 PC 전체 기준)")));
         }
-        let shadow = |ring: bool| {
-            let mut v = vec![
-                BoxShadow { color: c().shadow_tile().0, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: false },
-                BoxShadow { color: c().shadow_tile().1, offset: point(px(0.), px(3.)), blur_radius: px(10.), spread_radius: px(0.), inset: false },
-            ];
-            if ring {
-                v.insert(0, BoxShadow { color: hex(c().accent).opacity(0.45), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false });
-            } else if let Some(rim) = c().rim() {
-                v.insert(0, rim);
-            }
-            v
-        };
+        // No accent among these: a drop shadow is filled under the whole card, and a see-through terminal showed the
+        // ring's colour as a haze over all of its text.
+        let mut shadow = vec![
+            BoxShadow { color: c().shadow_tile().0, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: false },
+            BoxShadow { color: c().shadow_tile().1, offset: point(px(0.), px(3.)), blur_radius: px(10.), spread_radius: px(0.), inset: false },
+        ];
+        if ring.is_none() {
+            shadow.extend(c().rim());
+        }
         div()
             .absolute()
             .top(px(4.))
@@ -1672,10 +1690,10 @@ impl Workspace {
             .bottom(px(4.))
             .flex()
             .flex_col()
-            .rounded(px(16.))
+            .rounded(px(CARD_R))
             // The terminal's background at [theme] terminal_opacity (the backdrop shows through below 1).
             .bg(hex(c().term_bg).opacity(c().term_opacity))
-            .shadow(shadow(multi && focused))
+            .shadow(shadow)
             .overflow_hidden()
             .group(group.clone())
             // Any button: gpui moves the keyboard focus to a terminal on any click, so the workspace follows.
@@ -1684,17 +1702,24 @@ impl Workspace {
             .child(canvas(move |b, _, _| { cards.borrow_mut().insert(id, b); }, |_, _, _, _| {}).absolute().size_full())
             .child(
                 div()
+                    .relative()
                     .flex_none()
                     .h(px(HEAD_H))
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .pl(px(12.))
+                    // The logo over the text's first column.
+                    .pl(px(crate::terminal_view::PAD_L))
                     .pr(px(4.))
                     .min_w_0()
                     .font_family(ui_font())
                     .text_size(px(13.))
                     .text_color(if multi && !focused { hex(c().tile_fg2) } else { hex(c().tile_fg) })
+                    // A bar of its own, lighter on the pane in use, and a line under it (inside HEAD_H: the terminal's
+                    // rows stay where they are).
+                    .rounded_t(px(CARD_R))
+                    .bg(c().tile_ink(if multi && !focused { 0.04 } else { 0.08 }))
+                    .child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(c().tile_ink(if multi && !focused { 0.08 } else { 0.14 })))
                     .child(crate::assets::logo_tile(p.face(), 15.))
                     .child(
                         div()
@@ -1707,6 +1732,8 @@ impl Workspace {
                             .when(!multi || focused, |d| d.font_weight(FontWeight::MEDIUM))
                             .child(title),
                     )
+                    // The title and the details give way first; only then the state.
+                    .children(state.map(|s| div().flex().min_w_0().flex_shrink(0.001).overflow_hidden().child(s)))
                     .child(chips)
                     .child(div().flex_1())
                     .child(
@@ -1727,6 +1754,9 @@ impl Workspace {
                     ),
             )
             .child(div().flex_1().min_h_0().child(p.view.clone().cached(StyleRefinement::default().size_full())))
+            // Drawn over the card, not a border of it: that would take room and move the text of the pane picked. No
+            // listener and no id, so the mouse goes through it.
+            .children(ring.map(|color| div().absolute().inset_0().rounded(px(CARD_R)).border_2().border_color(color)))
     }
 
     fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1765,7 +1795,7 @@ impl Workspace {
                     .top(relative(r.y))
                     .w(relative(r.w))
                     .h(relative(r.h))
-                    .child(self.render_card(p, multi, id == focus && front, cx)),
+                    .child(self.render_card(p, multi, id == focus, front, cx)),
             );
         }
         for (k, d) in dividers.into_iter().enumerate() {
@@ -1890,5 +1920,18 @@ fn title_key(t: Option<&str>) -> (bool, String) {
     match t.chars().next() {
         Some(c) if ('\u{2800}'..='\u{28ff}').contains(&c) => (true, t[c.len_utf8()..].trim().to_string()),
         _ => (false, t.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ring_marks_only_the_picked_pane_of_several() {
+        assert_eq!(pane_ring(false, true, true), None, "a single pane");
+        assert_eq!(pane_ring(true, false, true), None, "another pane");
+        let (front, behind) = (pane_ring(true, true, true).unwrap(), pane_ring(true, true, false).unwrap());
+        assert!(front.a > 2. * behind.a && behind.a > 0.2, "{front:?} {behind:?}");
     }
 }

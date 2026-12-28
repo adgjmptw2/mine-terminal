@@ -3,6 +3,7 @@
 //   work-finish   work for ~1.2 s, then the ready screen
 //   work-wait     work, then ask for approval; the next line answers it, then work and ready
 //   work-quiet    Claude Code 2.1.3xx at work: its input box shows, no "esc to interrupt", silent for 2.5 s (its note says busy)
+//   title <text>  set the terminal's title (a session's long name)
 //   exit [code]   quit with that code
 //   /exit         quit (Claude Code's own command)
 // With FAKE_CLAUDE_SESSIONS=<folder> (claude only) it keeps Claude Code's session note, <config folder>\sessions\<pid>.json
@@ -109,6 +110,8 @@ const onLine = async (line) => {
       await sleep(400);
       screen(READY[vendor]);
     };
+  } else if (cmd.startsWith("title ")) {
+    w(`\x1b]2;${cmd.slice(6)}\x07`);
   } else if (cmd.startsWith("exit")) {
     process.exit(Number(cmd.split(/\s+/)[1] || 0));
   } else {

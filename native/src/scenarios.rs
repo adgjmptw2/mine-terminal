@@ -119,6 +119,7 @@ pub fn start(ws: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
                 "resets" => resets_smoke(cx, &ws, &e).await,
                 "themes" => themes(cx, &ws, &e).await,
                 "wallpaper" => wallpaper(cx, &ws, &e).await,
+                "pane-look" => pane_look(cx, &ws, &e).await,
                 "palette" => palette(cx, &ws, &e).await,
                 "settings-win" => settings_win(cx, &ws, &e).await,
                 #[cfg(not(feature = "company"))]
@@ -2266,6 +2267,136 @@ fn isolated() -> bool {
     let ok = nook::paths::env("NOOK_HOME").is_some_and(|h| std::path::Path::new(&h).join("smoke-home").is_file());
     smoke::check(ok, "NOOK_HOME is not a smoke's own folder (no smoke-home mark): this smoke would change the user's settings");
     ok
+}
+
+/// Three see-through panes over a flat picture: the one picked has a clear ring and a body as dark as the others' (the
+/// ring's colour once showed through all of it), picking another moves nothing (same columns and rows), and a press goes
+/// through the ring's layer to the pane under it. The pictures go to NOOK_SMOKE_SHOTS when it is set.
+async fn pane_look(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
+    prompt(cx, e).await;
+    let pic = nook::paths::data_dir().join("wallpaper.png");
+    if let Err(e) = image::RgbImage::from_pixel(64, 64, image::Rgb([150, 110, 100])).save(&pic) {
+        return smoke::check(false, format!("{}: {e}", pic.display()));
+    }
+    save_settings(cx, "[terminal]\ncursor_blink = false\n\n[theme]\nmode = \"dark\"\ncolor = \"wallpaper\"\nwallpaper_seed = \"#3d5ca8\"\nmaterial = \"glass\"\nchrome_opacity = 0.55\nterminal_opacity = 0.5\nwallpaper = \"wallpaper.png\"\nwallpaper_dim = 42\n").await;
+    smoke::check(until(cx, 5000, || read(cx, ws, |w| w.wallpaper_state().1).unwrap_or(false)).await, "the picture did not load");
+    act(cx, ws, |w, win, cx| w.split_focused(Dir::Row, win, cx));
+    act(cx, ws, |w, win, cx| w.split_focused(Dir::Col, win, cx));
+    wait(cx, 2500).await;
+    let ids = read(cx, ws, |w| w.active_panes()).unwrap_or_default();
+    if ids.len() != 3 {
+        return smoke::check(false, format!("{} panes", ids.len()));
+    }
+    let Some(hwnd) = act(cx, ws, |_, win, _| crate::hwnd_of(win).map(|h| h as isize)).flatten() else { return smoke::check(false, "no window") };
+    let shots = nook::paths::env("NOOK_SMOKE_SHOTS").map(std::path::PathBuf::from);
+    let mut grids = Vec::new();
+    let mut found = Vec::new();
+    for (n, picked) in ids.iter().enumerate() {
+        act(cx, ws, |w, win, cx| w.go_to_pane(*picked, win, cx));
+        // Drawn soon after; on a busy PC later (looked at again until it is right, for 5 s).
+        let mut tries = 0;
+        let (w, h, px4, bodies, wrong) = loop {
+            wait(cx, 400).await;
+            tries += 1;
+            let Some((w, h, px4)) = cx.background_executor().spawn(async move { nook::instance::capture(hwnd) }).await else {
+                return smoke::check(false, "no picture");
+            };
+            let (scale, view) = cx.update(|win, _| (win.scale_factor(), win.viewport_size())).unwrap();
+            // The picture has the window's unseen side borders too.
+            let side = (w as f32 - f32::from(view.width) * scale) / 2.;
+            let lum = |x: f32, y: f32| -> f32 {
+                let (x, y) = ((x * scale + side) as u32, (y * scale) as u32);
+                let i = (y.min(h - 1) * w + x.min(w - 1)) as usize * 4;
+                (0.0722 * px4[i] as f32 + 0.7152 * px4[i + 1] as f32 + 0.2126 * px4[i + 2] as f32) / 255.
+            };
+            let (mut bodies, mut wrong) = (Vec::new(), Vec::new());
+            for id in &ids {
+                let Some(b) = read(cx, ws, |w| w.card_box(*id)).flatten() else { return smoke::check(false, "a card was not drawn") };
+                let (l, t, bw, bh) = (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height));
+                // The body below its text, and the brightest point across the left edge there.
+                let body = lum(l + bw * 0.6, t + bh * 0.8);
+                let edge = (-6..=6).map(|d| lum(l + d as f32, t + bh * 0.8)).fold(0f32, f32::max);
+                if (edge - body > 0.35) != (id == picked) {
+                    wrong.push(format!("pane {id} (picked {picked}): edge {edge:.2} over body {body:.2}"));
+                }
+                bodies.push(body);
+            }
+            let (lo, hi) = bodies.iter().fold((1f32, 0f32), |(lo, hi), b| (lo.min(*b), hi.max(*b)));
+            if hi - lo >= 0.02 {
+                wrong.push(format!("picked {picked}: the panes' bodies differ {bodies:.3?}"));
+            }
+            if wrong.is_empty() || tries >= 12 {
+                break (w, h, px4, bodies, wrong);
+            }
+        };
+        smoke::check(wrong.is_empty(), wrong.join(" | "));
+        found.push(format!("{bodies:.3?}"));
+        grids.push(ids.iter().map(|id| read(cx, ws, |w| w.engine(*id)).flatten().map(|e| e.size())).collect::<Vec<_>>());
+        if let Some(dir) = &shots {
+            let mut px4 = px4;
+            for p in px4.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+                p[3] = 255;
+            }
+            let _ = std::fs::create_dir_all(dir);
+            let _ = image::RgbaImage::from_raw(w, h, px4).map(|img| img.save(dir.join(format!("pane-look-{n}.png"))));
+        }
+    }
+    smoke::check(grids.windows(2).all(|g| g[0] == g[1]), format!("picking a pane changed the grids {grids:?}"));
+    // The edge of a pane is its own.
+    if let Some(b) = read(cx, ws, |w| w.card_box(ids[0])).flatten() {
+        click(cx, point(b.origin.x + b.size.width / 2., b.origin.y + px(1.)), MouseButton::Left, 1, false);
+        smoke::check(read(cx, ws, |w| w.focused()).flatten() == Some(ids[0]), "a click on another pane's edge did not pick it");
+    }
+    // The ring's layer lies over the whole picked pane: a press goes through it (the ✕ there still closes the pane).
+    // Drawn there first: on the frame before, the layer was still over the pane picked before.
+    wait(cx, 600).await;
+    if let Some(b) = read(cx, ws, |w| w.card_box(ids[0])).flatten() {
+        click(cx, point(b.origin.x + b.size.width - px(16.), b.origin.y + px(16.)), MouseButton::Left, 1, false);
+        let gone = until(cx, 5000, || read(cx, ws, |w| w.active_panes().len()) == Some(2)).await;
+        smoke::check(gone, "the ✕ under the ring did not close the pane");
+    }
+    smoke::set("bodies", found.join(" "));
+    // A question waiting in a narrow pane with a long title: its pill (the only full accent in a head) still shows.
+    let Some((codex, _)) = agent_tab(cx, ws, Kind::Codex, "Ask Codex").await else { return };
+    type_line(cx, ws, codex, "title 로그인 흐름의 토큰 갱신 버그 고치고 테스트 추가하기 (auth/session.rs, refresh_token)").await;
+    type_line(cx, ws, codex, "work-wait").await;
+    smoke::check(until(cx, 12000, || agent_of(cx, ws, codex).is_some_and(|s| s.0 == AgentSt::Waiting)).await, "Codex does not wait");
+    for _ in 0..2 {
+        act(cx, ws, |w, win, cx| w.go_to_pane(codex, win, cx));
+        act(cx, ws, |w, win, cx| w.split_focused(Dir::Row, win, cx));
+        wait(cx, 400).await;
+    }
+    let accent = crate::theme::c().accent;
+    let (mut pill, mut whole) = (0, false);
+    let mut wide = 0.;
+    for _ in 0..12 {
+        wait(cx, 400).await;
+        let Some((w, h, px4)) = cx.background_executor().spawn(async move { nook::instance::capture(hwnd) }).await else {
+            return smoke::check(false, "no picture of the waiting pane");
+        };
+        let (scale, view) = cx.update(|win, _| (win.scale_factor(), win.viewport_size())).unwrap();
+        let side = (w as f32 - f32::from(view.width) * scale) / 2.;
+        let Some(b) = read(cx, ws, |w| w.card_box(codex)).flatten() else { return smoke::check(false, "the waiting pane was not drawn") };
+        wide = f32::from(b.size.width);
+        let at = |v: Pixels, off: f32| (f32::from(v) * scale + off) as u32;
+        let (x0, x1, y0) = (at(b.origin.x, side), at(b.origin.x + b.size.width, side).min(w), at(b.origin.y, 0.));
+        pill = (y0..(y0 + (32. * scale) as u32).min(h))
+            .flat_map(|y| (x0..x1).map(move |x| (y * w + x) as usize * 4))
+            .filter(|i| (u32::from(px4[i + 2]) << 16 | u32::from(px4[i + 1]) << 8 | u32::from(px4[*i])) == accent)
+            .count();
+        if let Some(dir) = &shots {
+            let rgba = px4.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            let _ = image::RgbaImage::from_raw(w, h, rgba).map(|img| img.save(dir.join("pane-look-waiting.png")));
+        }
+        // Whole (757 px of accent round its letters at scale 1): one cut short does not count.
+        if pill as f32 > 650. * scale * scale {
+            whole = true;
+            break;
+        }
+    }
+    smoke::set("waiting", format!("{pill} px in {wide:.0}"));
+    smoke::check(whole && wide < 300., format!("a waiting pane {wide:.0} px wide shows {pill} px of its pill"));
 }
 
 /// The background picture (wallpaper.rs): picked, its colour taken, the desktop's (the colour follows), a random one,
