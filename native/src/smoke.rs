@@ -47,6 +47,11 @@ pub fn done() {
     report().done.store(true, Ordering::Release);
 }
 
+/// Something was wrong already.
+pub fn failed() -> bool {
+    !report().problems.lock().unwrap().is_empty()
+}
+
 /// The window is closing by itself, and the program with it: the result is written here, not by the watcher.
 pub fn done_now() {
     if let Some(out) = arg("smoke-out").map(PathBuf::from) {

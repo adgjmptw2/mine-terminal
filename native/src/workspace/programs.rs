@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use gpui::{AnyElement, Div, Stateful, anchored, deferred};
 use nook::procmon::Job;
-use nook::procs::{self, Held, Line, Look, Of, Pick, Proc};
+use nook::procs::{self, Ended, Held, Line, Look, Of, Pick, Proc};
 
 /// A closed pane is looked at this long after: its programs had their moment to end (an agent's pane ends what is left
 /// of its job after 3 s; pty).
@@ -44,7 +44,7 @@ fn closed(job: Arc<Job>) -> Of {
 
 /// What still runs in closed panes without a window to be seen by.
 fn still_there(look: &Look, panes: &[Of]) -> Vec<Proc> {
-    panes.iter().flat_map(|of| procs::list(look, of)).filter(|p| p.held.is_none() && !p.windowed).collect()
+    panes.iter().flat_map(|of| procs::list(look, of)).filter(|p| p.held.is_none() && !p.windowed()).collect()
 }
 
 impl Programs {
@@ -128,19 +128,29 @@ impl Workspace {
 
     pub(super) fn end_in(&mut self, left: Arc<Left>, cx: &mut Context<Self>) {
         cx.spawn(async move |ws: WeakEntity<Workspace>, cx: &mut AsyncApp| {
-            let kept = cx.background_executor().spawn(async move { procs::end_picked(&left.panes, &left.picked) }).await;
+            let ended = cx.background_executor().spawn(async move { procs::end_picked(&left.panes, &left.picked) }).await;
             let _ = ws.update(cx, |ws, cx| {
-                ws.say_kept(kept, cx);
+                ws.say_ended(ended, cx);
                 ws.read_programs(cx);
             });
         })
         .detach();
     }
 
-    fn say_kept(&mut self, kept: usize, cx: &mut Context<Self>) {
+    /// Says which did not end; nothing when all did.
+    fn say_ended(&mut self, ended: Ended, cx: &mut Context<Self>) {
+        let Ended { kept, spared } = ended;
         if kept > 0 {
             self.notice(format!("프로그램 {kept}개는 끝내지 못했어요. 관리자 권한으로 켜진 것일 수 있어요."), cx);
         }
+        if spared > 0 {
+            self.notice(format!("프로그램 {spared}개는 끝내지 않았어요. 그 사이 창을 새로 열었거나 보호할 프로그램으로 바뀌었어요."), cx);
+        }
+    }
+
+    /// 그대로 두기: nothing asks about those again.
+    pub(super) fn let_be(&mut self, left: &Arc<Left>) {
+        self.unanswered.retain(|l| !Arc::ptr_eq(l, left));
     }
 
     /// Before the shells of `ids` end: what they started outside their jobs is noted while its starter still tells (some
@@ -172,18 +182,26 @@ impl Workspace {
             let mut wait = SETTLE;
             loop {
                 cx.background_executor().timer(wait).await;
-                let Ok(panes) = ws.update(cx, |ws, _| ws.settled_panes()) else { return };
-                let (left, procs) = cx
+                let Ok((panes, before)) = ws.update(cx, |ws, _| (ws.settled_panes(), ws.unanswered.clone())) else { return };
+                let (left, procs, over) = cx
                     .background_executor()
                     .spawn(async move {
-                        let procs = still_there(&Look::now(), &panes);
-                        (Left { panes, picked: procs.iter().map(Pick::from).collect() }, procs)
+                        let look = Look::now();
+                        let procs = still_there(&look, &panes);
+                        // Those unanswered whose programs have all ended by now.
+                        let over: Vec<Arc<Left>> = before.into_iter().filter(|l| l.panes.iter().all(|of| procs::all_gone(&look, of))).collect();
+                        (Left { panes, picked: procs.iter().map(Pick::from).collect() }, procs, over)
                     })
                     .await;
                 let next = ws.update(cx, |ws, cx| {
                     // Known now (until here the window's own question looks at them).
                     ws.closed_jobs.drain(..left.panes.len());
+                    for l in &over {
+                        ws.let_be(l);
+                    }
                     if !procs.is_empty() {
+                        let left = Arc::new(left);
+                        ws.unanswered.push(Arc::clone(&left));
                         let title = format!("닫은 칸의 프로그램 {}개가 아직 켜져 있어요", procs.len());
                         let body = procs::names(&procs.iter().collect::<Vec<_>>());
                         ws.toast(overlays::Toast::left(title, body, left), ASK_FOR, cx);
@@ -212,7 +230,7 @@ impl Workspace {
         let look = Look::now();
         let mut panes: Vec<Of> = self.panes.keys().filter_map(|id| self.programs_of(*id)).collect();
         let mut procs: Vec<Proc> = panes.iter().flat_map(|of| procs::stay(&procs::list(&look, of), of.agent_pane).into_iter().cloned().collect::<Vec<_>>()).collect();
-        let asked = self.toasts.iter().filter_map(overlays::Toast::asks_about).flat_map(|l| l.panes.iter().map(|of| Arc::clone(&of.job)));
+        let asked = self.unanswered.iter().flat_map(|l| l.panes.iter().map(|of| Arc::clone(&of.job)));
         let gone: Vec<Of> = self.closed_jobs.iter().map(|(_, job)| Arc::clone(job)).chain(asked).map(closed).collect();
         procs.extend(still_there(&look, &gone));
         panes.extend(gone);
@@ -226,12 +244,12 @@ impl Workspace {
         self.closing_programs = true;
         let asked: HashSet<PaneId> = self.panes.keys().copied().collect();
         cx.spawn_in(window, async move |ws: WeakEntity<Workspace>, cx: &mut AsyncWindowContext| {
-            let kept = cx.background_executor().spawn(async move { procs::end_picked(&left.panes, &left.picked) }).await;
+            let ended = cx.background_executor().spawn(async move { procs::end_picked(&left.panes, &left.picked) }).await;
             let _ = cx.update(|window, app| {
                 ws.update(app, |ws, cx| {
                     ws.closing_programs = false;
-                    ws.say_kept(kept, cx);
-                    if kept == 0 && (ws.panes.keys().all(|id| asked.contains(id)) || ws.should_close(window, cx)) {
+                    ws.say_ended(ended, cx);
+                    if ended.all() && (ws.panes.keys().all(|id| asked.contains(id)) || ws.should_close(window, cx)) {
                         ws.close_window(window);
                     }
                 })
@@ -366,6 +384,11 @@ impl Workspace {
     /// For smokes: where pane `id`'s CPU·memory chip was drawn.
     pub fn stat_box(&self, id: PaneId) -> Option<Bounds<Pixels>> {
         self.stat_boxes.borrow().get(&id).copied()
+    }
+
+    /// For smokes: 끝내기 on the row of `pid`.
+    pub fn end_pid(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_end(vec![pid], window, cx);
     }
 
     /// For smokes: 끝내기 on the rows of `name`.

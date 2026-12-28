@@ -497,6 +497,17 @@ async fn snap(cx: &mut Cx, ws: &WeakEntity<Workspace>, name: &str) {
 /// its own, out of the pane's job when `outside` (as agy starts itself), and says its pid.
 const RUN: &str = "Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"kernel32.dll\",CharSet=CharSet.Unicode)] public static extern bool CreateProcessW(IntPtr a,System.Text.StringBuilder c,IntPtr p,IntPtr t,bool i,uint f,IntPtr e,IntPtr d,byte[] s,byte[] r); [DllImport(\"kernel32.dll\")] public static extern bool CloseHandle(IntPtr h);'; function run($c,[bool]$o){ $s=New-Object byte[] 104; $s[0]=104; $r=New-Object byte[] 24; $f=0x08000000; if($o){$f=0x09000000}; if([W.K]::CreateProcessW(0,[Text.StringBuilder]$c,0,0,$false,$f,0,0,$s,$r)){ [void][W.K]::CloseHandle([IntPtr][BitConverter]::ToInt64($r,0)); [void][W.K]::CloseHandle([IntPtr][BitConverter]::ToInt64($r,8)); [BitConverter]::ToInt32($r,16) } }\r";
 
+/// A program with a window, and one it started that opens its own once the file `flag` is there (its pid in `flag`.pid).
+const WINDOWS: &str = r#"param([switch]$child,$flag)
+Add-Type -AssemblyName System.Windows.Forms
+if($child){ while(!(Test-Path $flag)){ Start-Sleep -Milliseconds 50 } } else {
+  $i=New-Object Diagnostics.ProcessStartInfo 'powershell.exe',"-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -child -flag `"$flag`""
+  $i.UseShellExecute=$false; $i.CreateNoWindow=$true
+  [IO.File]::WriteAllText("$flag.pid",[string][Diagnostics.Process]::Start($i).Id)
+}
+$f=New-Object Windows.Forms.Form; [void]$f.ShowDialog()
+"#;
+
 /// Starts a ping that lives on after its pane from the shell of `e` (`RUN` typed there before): its pid and start.
 async fn stray(cx: &mut Cx, e: &Engine, word: &str) -> Option<(u32, u64)> {
     e.write(format!("'{word} '+(run 'ping -n 90 127.0.0.1' $true)\r").as_bytes());
@@ -609,7 +620,7 @@ async fn programs(cx: &mut Cx, ws: &WeakEntity<Workspace>, first: PaneId) {
     act(cx, ws, |w, win, cx| w.should_close(win, cx));
     smoke::check(read(cx, ws, |w| w.modal_choice().0.is_some()).unwrap_or(false), "the window's question forgot the notice");
     key(cx, "escape", false);
-    smoke::check(act(cx, ws, |w, _, cx| w.end_left_behind(cx)).unwrap_or(false), "the notice has no button");
+    smoke::check(act(cx, ws, |w, _, cx| w.answer_left_behind(true, cx)).unwrap_or(false), "the notice has no button");
     smoke::check(until(cx, 5000, || !runs(left)).await, "the notice's button ended nothing");
     // A pane that leaves nothing says nothing.
     let Some(third) = act(cx, ws, |w, win, cx| w.new_tab(win, cx)).flatten() else { return smoke::check(false, "no third tab") };
@@ -617,6 +628,53 @@ async fn programs(cx: &mut Cx, ws: &WeakEntity<Workspace>, first: PaneId) {
     act(cx, ws, |w, win, cx| w.close_pane(third, win, cx));
     wait(cx, 5000).await;
     smoke::check(notes(cx).is_empty(), format!("a notice about nothing: {:?}", notes(cx)));
+
+    // 그대로 두기: the window does not ask about it again.
+    let Some(leaves) = act(cx, ws, |w, win, cx| w.new_tab(win, cx)).flatten() else { return smoke::check(false, "no tab to leave one") };
+    let e5 = read(cx, ws, |w| w.engine(leaves)).flatten().unwrap();
+    prompt(cx, &e5).await;
+    e5.write(RUN.as_bytes());
+    let kept = stray(cx, &e5, "kept").await;
+    act(cx, ws, |w, win, cx| w.close_pane(leaves, win, cx));
+    smoke::check(until(cx, 9000, || !notes(cx).is_empty()).await && runs(kept), format!("no notice about {kept:?}"));
+    act(cx, ws, |w, _, cx| w.answer_left_behind(false, cx));
+    let closes = act(cx, ws, |w, win, cx| w.should_close(win, cx)).unwrap_or(false);
+    smoke::check(closes && modal(cx).is_none() && runs(kept), format!("asked again about what is to be left: {:?}", modal(cx)));
+    if let Some((pid, _)) = kept.filter(|_| runs(kept)) {
+        let _ = std::process::Command::new("taskkill.exe").args(["/F", "/PID", &pid.to_string()]).stdout(std::process::Stdio::null()).status();
+    }
+
+    // Asked to end a program that has a window, what it started opens one of its own: that one stays, and it is said.
+    let dir = nook::paths::data_dir();
+    let (script, flag) = (dir.join("windows.ps1"), dir.join("windows.flag"));
+    let told = dir.join("windows.flag.pid");
+    let _ = (std::fs::remove_file(&flag), std::fs::remove_file(&told));
+    std::fs::write(&script, WINDOWS).unwrap();
+    e.write(format!("'editor '+(run 'powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" -flag \"{}\"' $false)\r", script.display(), flag.display()).as_bytes());
+    let editor = |e: &Engine| e.screen_text().iter().find_map(|r| r.strip_prefix("editor ").and_then(|p| p.trim().parse::<u32>().ok()));
+    until(cx, 5000, || editor(&e).is_some() && told.is_file()).await;
+    let child = std::fs::read_to_string(&told).ok().and_then(|p| p.trim().parse::<u32>().ok());
+    let (Some(editor), Some(child)) = (editor(&e), child) else { return smoke::check(false, "the program with a window did not start") };
+    let of = nook::procs::Of { job: e.job().unwrap(), root: e.pid(), agent_pane: false, agent: None };
+    let window = |pid: u32| nook::procs::list(&nook::procs::Look::now(), &of).into_iter().find(|p| p.pid == pid).map(|p| (p.window(), p.windowed()));
+    smoke::check(until(cx, 20000, || window(editor) == Some((true, true)) && window(child) == Some((false, true))).await, format!("no window: {:?} {:?}", window(editor), window(child)));
+    act(cx, ws, |w, win, cx| w.run_command("programs", win, cx));
+    until(cx, 3000, || rows(cx).len() > 1).await;
+    act(cx, ws, |w, win, cx| w.end_pid(editor, win, cx));
+    smoke::check(modal(cx).is_some(), "no question about the program with a window");
+    std::fs::write(&flag, "").unwrap();
+    smoke::check(until(cx, 20000, || window(child) == Some((true, true))).await, "the second window did not open");
+    act(cx, ws, |w, win, cx| w.choose(Choice::Yes, win, cx));
+    smoke::check(until(cx, 5000, || window(editor).is_none()).await, "the program with a window was not ended");
+    smoke::check(until(cx, 3000, || notes(cx).iter().any(|n| n.contains("끝내지 않았어요"))).await, format!("not said to stay: {:?}", notes(cx)));
+    smoke::check(window(child).is_some_and(|w| w.0), "the window that opened meanwhile was closed");
+    snap(cx, ws, "programs-spared").await;
+    // Asked about it with its window up, it ends.
+    act(cx, ws, |w, win, cx| w.end_pid(child, win, cx));
+    act(cx, ws, |w, win, cx| w.choose(Choice::Yes, win, cx));
+    smoke::check(until(cx, 5000, || window(child).is_none()).await, "asked again, it was not ended");
+    act(cx, ws, |w, win, cx| w.run_command("programs", win, cx));
+    until(cx, 12000, || notes(cx).is_empty()).await;
 
     // A question about a pane's program goes with the pane.
     let Some(fourth) = act(cx, ws, |w, win, cx| w.new_tab(win, cx)).flatten() else { return smoke::check(false, "no fourth tab") };
@@ -632,22 +690,30 @@ async fn programs(cx: &mut Cx, ws: &WeakEntity<Workspace>, first: PaneId) {
     smoke::check(until(cx, 5000, || read(cx, ws, |w| w.engine(fourth).is_none()).unwrap_or(false)).await, "the fourth tab's shell did not end");
     smoke::check(until(cx, 1000, || modal(cx).is_none()).await && runs(asked), "the question outlived its pane");
     smoke::check(pane_focused(cx, ws, first), "the keyboard is not in the pane left");
-    until(cx, 9000, || !notes(cx).is_empty()).await;
-    act(cx, ws, |w, _, cx| w.end_left_behind(cx));
-    smoke::check(until(cx, 5000, || !runs(asked)).await, "the fourth tab's program runs on");
+    // Other notices push its own out, unanswered: the window still knows of it.
+    smoke::check(until(cx, 9000, || !notes(cx).is_empty()).await, "no notice about the fourth tab's program");
+    act(cx, ws, |w, _, cx| (0..3).for_each(|i| w.notice(format!("알림 {i}"), cx)));
+    smoke::check(!notes(cx).iter().any(|n| n.eq_ignore_ascii_case("ping.exe")), format!("still up: {:?}", notes(cx)));
+    let closes = act(cx, ws, |w, win, cx| w.should_close(win, cx)).unwrap_or(true);
+    smoke::check(!closes && read(cx, ws, |w| w.modal_choice().0.is_some()).unwrap_or(false), "the window forgot what nobody answered for");
+    key(cx, "escape", false);
 
     // Last: one pane, a program that lives on. The window asks though it has one pane; the third button ends the
     // program, then the window goes, and this run with it (its result is written first).
     let last = stray(cx, &e, "last").await;
     let closes = act(cx, ws, |w, win, cx| w.should_close(win, cx)).unwrap_or(true);
-    smoke::check(!closes && runs(last), format!("one pane with a program left: closes {closes}"));
+    smoke::check(!closes && runs(last) && runs(asked), format!("one pane with a program left: closes {closes}"));
+    // (What is wrong already is told before the window takes this run with it.)
+    if smoke::failed() {
+        return;
+    }
     // Watched from a thread of its own: once the window is gone nothing of this runs any more.
     std::thread::spawn(move || {
         let t = Instant::now();
-        while runs(last) && t.elapsed() < Duration::from_secs(5) {
+        while (runs(last) || runs(asked)) && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        smoke::check(!runs(last), "the third button left the program running");
+        smoke::check(!runs(last) && !runs(asked), format!("the third button left running: {} {}", runs(last), runs(asked)));
         smoke::done_now();
     });
     act(cx, ws, |w, win, cx| w.choose(Choice::Also, win, cx));

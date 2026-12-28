@@ -43,10 +43,8 @@ pub struct Proc {
     /// The TCP ports it listens on.
     pub ports: Vec<u16>,
     pub held: Option<Held>,
-    /// It has a window on screen.
-    pub window: bool,
-    /// It, or the program it was started by, has one.
-    pub windowed: bool,
+    /// Itself, what started it, and so on up.
+    pub line: Vec<Kin>,
     /// The program that started it has ended.
     pub orphan: bool,
     /// It runs on when the pane's console closes, as far as can be told: outside the pane's job, on a console of its
@@ -56,7 +54,26 @@ pub struct Proc {
     pub stray: bool,
 }
 
+/// One of `Proc::line`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kin {
+    pub pid: u32,
+    pub started: u64,
+    /// It has a window on screen.
+    pub window: bool,
+}
+
 impl Proc {
+    /// It has a window of its own on screen.
+    pub fn window(&self) -> bool {
+        self.line.first().is_some_and(|k| k.window)
+    }
+
+    /// It has, or something above it.
+    pub fn windowed(&self) -> bool {
+        self.line.iter().any(|k| k.window)
+    }
+
     pub fn age(&self) -> Duration {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() / 100 + 116_444_736_000_000_000;
         Duration::from_nanos((now as u64).saturating_sub(self.started).saturating_mul(100))
@@ -107,6 +124,11 @@ pub struct Of {
     pub agent: Option<u32>,
 }
 
+/// Nothing of the pane runs any more.
+pub fn all_gone(look: &Look, of: &Of) -> bool {
+    of.job.members(Some(&look.table)).is_empty()
+}
+
 /// The pane's programs (console hosts, which are part of the terminal, left out).
 pub fn list(look: &Look, of: &Of) -> Vec<Proc> {
     let raws = of
@@ -115,7 +137,7 @@ pub fn list(look: &Look, of: &Of) -> Vec<Proc> {
         .into_iter()
         .filter_map(|m| {
             // Its name asked of itself too: the table's may be of an earlier program with that pid.
-            let name = image_name(m.pid).filter(|_| started_at(m.pid) == Some(m.started))?;
+            let name = image_name(m.pid).or_else(|| Some(look.table.get(&m.pid)?.1.clone())).filter(|_| started_at(m.pid) == Some(m.started))?;
             let (parent, started) = (m.parent, m.started);
             // A parent that cannot be opened still runs; one started later is another program with its pid.
             let orphan = !look.table.contains_key(&parent) || started_at(parent).is_some_and(|p| p > started);
@@ -155,8 +177,7 @@ fn arrange(raws: Vec<Raw>, of: &Of, windows: &HashSet<u32>) -> Vec<Proc> {
         .filter(|r| !is_host(&r.name))
         .map(|r| Proc {
             held: (r.pid != of.root && is_mine(&r.name)).then_some(Held::Mine),
-            window: windows.contains(&r.pid),
-            windowed: windows.contains(&r.pid),
+            line: vec![Kin { pid: r.pid, started: r.started, window: windows.contains(&r.pid) }],
             apart: r.pid != of.root && (r.stray || r.orphan || own_console.contains(&r.pid)),
             pid: r.pid,
             started: r.started,
@@ -249,7 +270,8 @@ fn arrange(raws: Vec<Raw>, of: &Of, windows: &HashSet<u32>) -> Vec<Proc> {
             if gone.contains(&up) || all[up].held == Some(Held::Mine) {
                 gone.insert(i);
             }
-            all[i].windowed |= all[up].windowed;
+            let above = all[up].line.clone();
+            all[i].line.extend(above);
             all[i].apart |= all[up].apart;
         }
     }
@@ -290,7 +312,7 @@ pub fn lines(procs: Vec<Proc>) -> Vec<Line> {
 pub fn with_children<'a>(procs: &'a [Proc], pids: &[u32]) -> Vec<&'a Proc> {
     let mut have: HashSet<u32> = pids.iter().copied().collect();
     loop {
-        let more: Vec<u32> = procs.iter().filter(|p| !p.orphan && !have.contains(&p.pid) && p.held.is_none() && have.contains(&p.parent) && !p.window).map(|p| p.pid).collect();
+        let more: Vec<u32> = procs.iter().filter(|p| !p.orphan && !have.contains(&p.pid) && p.held.is_none() && have.contains(&p.parent) && !p.window()).map(|p| p.pid).collect();
         if more.is_empty() {
             break;
         }
@@ -307,7 +329,7 @@ pub fn stay(procs: &[Proc], all_end: bool) -> Vec<&Proc> {
         None | Some(Held::Agent) => p.stray,
         Some(Held::Shell | Held::Mine) => false,
     };
-    procs.iter().filter(|p| !p.windowed && apart(p)).collect()
+    procs.iter().filter(|p| !p.windowed() && apart(p)).collect()
 }
 
 /// "node.exe :3000, cmd.exe 12개": every name (what is ended is said), each with its ports.
@@ -335,44 +357,66 @@ pub fn names(procs: &[&Proc]) -> String {
     seen.iter().map(part).collect::<Vec<_>>().join(", ")
 }
 
-/// A program someone agreed to end: this very process, whether it (or what started it) had a window then, and whether
-/// it was an agent's (only when its window closes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A program someone agreed to end: this very process, as it was when asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pick {
     pub pid: u32,
     pub started: u64,
-    pub windowed: bool,
+    /// `Proc::line` then.
+    pub line: Vec<Kin>,
+    /// It was an agent's (ended only when its window closes).
     pub agent: bool,
 }
 
 impl From<&Proc> for Pick {
     fn from(p: &Proc) -> Pick {
-        Pick { pid: p.pid, started: p.started, windowed: p.windowed, agent: p.held == Some(Held::Agent) }
+        Pick { pid: p.pid, started: p.started, line: p.line.clone(), agent: p.held == Some(Held::Agent) }
     }
 }
 
-/// Ends `picked`, as far as those panes still have them, none has come to be held and none has opened a window since (or
-/// belongs to one that did). Nothing else: what they started meanwhile was not asked about. Waits a moment for them to
-/// go. Returns how many still run.
-pub fn end_picked(panes: &[Of], picked: &[Pick]) -> usize {
-    let look = Look::now();
-    let mut targets: Vec<(u32, u64)> = Vec::new();
-    for of in panes {
-        let ok = |p: &&Proc| {
-            let Some(k) = picked.iter().find(|k| (k.pid, k.started) == (p.pid, p.started)) else { return false };
-            (p.held.is_none() || (k.agent && p.held == Some(Held::Agent))) && (k.windowed || !p.windowed)
-        };
-        targets.extend(list(&look, of).iter().filter(ok).map(|p| (p.pid, p.started)));
+/// Those of `picked` that may still end: not one that has come to be held; nor one that opened a window of its own since
+/// (something may be unsaved there), nor what it had started, unless that had a window itself when asked about.
+fn agreed(procs: &[Proc], picked: &[Pick]) -> Vec<(u32, u64)> {
+    let windows: HashSet<(u32, u64)> = procs.iter().filter(|p| p.window()).map(|p| (p.pid, p.started)).collect();
+    // By who started whom when asked (one between may have ended since), up to the nearest window there was.
+    let new_window = |k: &Pick| k.line.iter().take_while(|a| !a.window).any(|a| windows.contains(&(a.pid, a.started)));
+    let ok = |p: &&Proc| {
+        let Some(k) = picked.iter().find(|k| (k.pid, k.started) == (p.pid, p.started)) else { return false };
+        (p.held.is_none() || (k.agent && p.held == Some(Held::Agent))) && !new_window(k)
+    };
+    procs.iter().filter(ok).map(|p| (p.pid, p.started)).collect()
+}
+
+/// What came of `end_picked`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ended {
+    /// They were to end and still run.
+    pub kept: usize,
+    /// They run on because they were let be (`agreed`).
+    pub spared: usize,
+}
+
+impl Ended {
+    pub fn all(&self) -> bool {
+        *self == Ended::default()
     }
+}
+
+/// Ends `picked`, as far as those panes still have them and it is still what was asked about (`agreed`). Nothing else:
+/// what they started meanwhile was not in the question. Waits a moment for them to go.
+pub fn end_picked(panes: &[Of], picked: &[Pick]) -> Ended {
+    let look = Look::now();
+    let targets: Vec<(u32, u64)> = panes.iter().flat_map(|of| agreed(&list(&look, of), picked)).collect();
     end(&targets);
-    let left = || targets.iter().filter(|&&(pid, at)| started_at(pid) == Some(at)).count();
+    let runs = |t: &(u32, u64)| started_at(t.0) == Some(t.1);
     for _ in 0..40 {
-        if left() == 0 {
-            return 0;
+        if !targets.iter().any(runs) {
+            break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    left()
+    let spared = picked.iter().map(|k| (k.pid, k.started)).filter(|t| !targets.contains(t) && runs(t)).count();
+    Ended { kept: targets.iter().filter(|t| runs(t)).count(), spared }
 }
 
 /// Ends these very processes (pid and start), and nothing that has taken a pid since.
@@ -478,7 +522,7 @@ mod tests {
     }
 
     fn proc(pid: u32, parent: u32, name: &str, mem: u64) -> Proc {
-        Proc { pid, started: 1, parent, name: name.into(), mem, ports: vec![], held: None, window: false, windowed: false, orphan: false, apart: false, stray: false }
+        Proc { pid, started: 1, parent, name: name.into(), mem, ports: vec![], held: None, line: vec![], orphan: false, apart: false, stray: false }
     }
 
     #[test]
@@ -558,7 +602,7 @@ mod tests {
         lost.orphan = true;
         let raws = vec![raw(10, 1, "powershell.exe", 0), code, raw(12, 11, "Code.exe", 6), lost];
         let all = arrange(raws, &of(10, false, None), &HashSet::from([11]));
-        assert_eq!(all.iter().filter(|p| p.windowed).map(|p| p.pid).collect::<Vec<_>>(), [11, 12]);
+        assert_eq!(all.iter().filter(|p| p.windowed()).map(|p| p.pid).collect::<Vec<_>>(), [11, 12]);
         assert_eq!(stay(&all, false).iter().map(|p| p.pid).collect::<Vec<_>>(), [13]);
         assert!(all.iter().find(|p| p.pid == 13).unwrap().left_over());
         // An agent's own process outside the job outlives its pane.
@@ -592,10 +636,12 @@ mod tests {
         assert!(with_children(&all, &[4]).is_empty());
         // What has a window of its own stays, unless picked (its own helpers with it).
         let mut all = [proc(1, 0, "node.exe", 1), proc(2, 1, "chrome.exe", 1), proc(3, 2, "chrome.exe", 1)];
-        (all[1].window, all[1].windowed, all[2].windowed) = (true, true, true);
+        let kin = |pid, window| Kin { pid, started: 1, window };
+        (all[1].line, all[2].line) = (vec![kin(2, true)], vec![kin(3, false), kin(2, true)]);
         assert_eq!(with_children(&all, &[1]).len(), 1);
         assert_eq!(with_children(&all, &[2]).len(), 2);
-        (all[0].window, all[2].window) = (true, true);
+        all[0].line = vec![kin(1, true)];
+        all[2].line[0].window = true;
         assert_eq!(with_children(&all, &[1]).len(), 1);
         assert_eq!(with_children(&all, &[2]).len(), 1);
     }
@@ -645,6 +691,42 @@ mod tests {
     }
 
     #[test]
+    fn what_opened_a_window_since_is_let_be() {
+        // An editor (its window up) → a server → its worker; and a tool of the editor's with a window already.
+        let raws = || vec![raw(10, 1, "editor.exe", 0), raw(11, 10, "server.exe", 1), raw(12, 11, "worker.exe", 2), raw(13, 11, "viewer.exe", 3)];
+        let at = |windows: &[u32]| arrange(raws(), &of(1, false, None), &windows.iter().copied().collect());
+        let pids = |now: &[Proc], picked: &[Pick]| agreed(now, picked).iter().map(|t| t.0).collect::<Vec<_>>();
+        let asked: Vec<Pick> = at(&[10, 13]).iter().map(Pick::from).collect();
+        assert_eq!(pids(&at(&[10, 13]), &asked), [10, 11, 12, 13]);
+        // The server opens a window while it is asked: it stays with its worker; what had a window then ends as agreed.
+        assert_eq!(pids(&at(&[10, 11, 13]), &asked), [10, 13]);
+        assert_eq!(pids(&at(&[10, 12, 13]), &asked), [10, 11, 13]);
+        // One between ended meanwhile: who started whom is known from the question.
+        let deep = vec![raw(10, 1, "editor.exe", 0), raw(11, 10, "server.exe", 1), raw(12, 11, "cmd.exe", 2), raw(13, 12, "worker.exe", 3)];
+        let asked_deep: Vec<Pick> = arrange(deep, &of(1, false, None), &HashSet::from([10])).iter().map(Pick::from).collect();
+        let mut lone = raw(13, 12, "worker.exe", 3);
+        lone.orphan = true;
+        let now = arrange(vec![raw(10, 1, "editor.exe", 0), raw(11, 10, "server.exe", 1), lone], &of(1, false, None), &HashSet::from([10, 11]));
+        assert_eq!(pids(&now, &asked_deep), [10]);
+        // The same when the one that opened a window was not picked.
+        assert!(pids(&now, &asked_deep[2..]).is_empty());
+        // Its own window closed meanwhile, one that was there above it: no new one.
+        assert_eq!(pids(&at(&[10]), &asked), [10, 11, 12, 13]);
+        // One picked alone under a window that was there before; and under one new since, though that was not picked.
+        let one: Vec<Pick> = at(&[10]).iter().filter(|p| p.pid == 11).map(Pick::from).collect();
+        assert_eq!(pids(&at(&[10]), &one), [11]);
+        let low: Vec<Pick> = at(&[10]).iter().filter(|p| p.pid == 12).map(Pick::from).collect();
+        assert_eq!((pids(&at(&[10]), &low), pids(&at(&[10, 11]), &low)), (vec![12], vec![]));
+        // Nothing had a window, then what started them has one: all under it are its.
+        let none: Vec<Pick> = at(&[]).iter().filter(|p| p.pid != 10).map(Pick::from).collect();
+        assert!(pids(&at(&[10]), &none).is_empty());
+        // One that has come to be held.
+        let mut now = at(&[10, 13]);
+        now[1].held = Some(Held::Agent);
+        assert_eq!(pids(&now, &asked), [10, 12, 13]);
+    }
+
+    #[test]
     fn what_broke_away_is_found_kept_and_ended_by_its_start() {
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         let job = Job::new(true).unwrap();
@@ -673,9 +755,11 @@ mod tests {
         end(&[(pid, p.started - 1)]);
         assert_eq!(started_at(pid), Some(p.started));
         let of = [of];
-        assert_eq!(end_picked(&of, &[Pick { started: p.started - 1, ..Pick::from(p) }]), 0);
+        assert!(end_picked(&of, &[Pick { started: p.started - 1, ..Pick::from(p) }]).all());
         assert_eq!(started_at(pid), Some(p.started));
-        assert_eq!(end_picked(&of, &[Pick::from(p)]), 0);
+        // One that has a window of its own since is let be, and said to be.
+        assert_eq!(agreed(&[Proc { line: vec![Kin { window: true, ..p.line[0] }], ..p.clone() }], &[Pick::from(p)]), []);
+        assert!(end_picked(&of, &[Pick::from(p)]).all());
         assert!(until(|| started_at(pid) != Some(p.started)), "still runs");
         assert!(list(&Look::now(), &of[0]).is_empty());
     }

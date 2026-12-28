@@ -380,6 +380,9 @@ pub struct Workspace {
     stat_boxes: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
     /// The jobs of panes closed a moment ago, looked at once for what still runs there.
     closed_jobs: Vec<(std::time::Instant, Arc<nook::procmon::Job>)>,
+    /// What closed panes left running, told in a notice and neither ended nor to be let be: the window says so again
+    /// when it closes.
+    unanswered: Vec<Arc<programs::Left>>,
     /// The programs the window leaves are being ended; it closes after them.
     closing_programs: bool,
     toasts: Vec<overlays::Toast>,
@@ -562,6 +565,7 @@ impl Workspace {
             programs_read: 0,
             stat_boxes: Rc::default(),
             closed_jobs: Vec::new(),
+            unanswered: Vec::new(),
             closing_programs: false,
             toasts: Vec::new(),
             next_toast: 1,

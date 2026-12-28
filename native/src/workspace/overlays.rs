@@ -143,13 +143,8 @@ pub(super) struct Toast {
 }
 
 impl Toast {
-    /// What it asks about, if it is about a closed pane's programs.
-    pub(super) fn asks_about(&self) -> Option<&super::programs::Left> {
-        self.left.as_deref()
-    }
-
-    pub(super) fn left(title: String, body: String, left: super::programs::Left) -> Toast {
-        Toast { id: 0, body, kind: ToastKind::Plain, title: Some(title), agent: None, owner: None, left: Some(std::sync::Arc::new(left)) }
+    pub(super) fn left(title: String, body: String, left: std::sync::Arc<super::programs::Left>) -> Toast {
+        Toast { id: 0, body, kind: ToastKind::Plain, title: Some(title), agent: None, owner: None, left: Some(left) }
     }
 
     pub(super) fn agent(agent: nook::agents::Kind, title: String, body: String, kind: ToastKind, owner: PaneId) -> Toast {
@@ -529,11 +524,15 @@ impl Workspace {
         }, self.modal_at)
     }
 
-    /// 끝내기 on the notice about what a closed pane left. For smokes.
-    pub fn end_left_behind(&mut self, cx: &mut Context<Self>) -> bool {
+    /// 끝내기, or 그대로 두기 (not `end`), on the notice about what a closed pane left. For smokes.
+    pub fn answer_left_behind(&mut self, end: bool, cx: &mut Context<Self>) -> bool {
         let Some((id, left)) = self.toasts.iter().find_map(|t| Some((t.id, t.left.clone()?))) else { return false };
         self.close_toast(id, cx);
-        self.end_in(left, cx);
+        if end {
+            self.end_in(left, cx);
+        } else {
+            self.let_be(&left);
+        }
         true
     }
 
@@ -593,6 +592,7 @@ impl Workspace {
                 .children(t.title.clone().map(|title| div().font_weight(FontWeight::SEMIBOLD).text_color(hex(c().fg)).child(title)))
                 .child(div().text_color(body_color).when(matches!(t.kind, ToastKind::Wait | ToastKind::Done), |d| d.font_weight(FontWeight::SEMIBOLD)).child(t.body.clone()))
                 .when_some(left, |d, left| {
+                    let leave = left.clone();
                     d.child(
                         div()
                             .flex()
@@ -605,6 +605,7 @@ impl Workspace {
                             })))
                             .child(button("toast-leave", "그대로 두기", false).on_click(cx.listener(move |ws, _: &ClickEvent, window, cx| {
                                 ws.close_toast(id, cx);
+                                ws.let_be(&leave);
                                 ws.refocus(window, cx);
                             }))),
                     )
