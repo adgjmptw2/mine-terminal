@@ -39,7 +39,7 @@ pub fn company_default_file() -> String {
     };
     let mut out: String = head
         .lines()
-        .filter(|l| !l.starts_with("toggle-pipeline ="))
+        .filter(|l| !l.starts_with("toggle-pipeline =") && !l.starts_with("toggle-tracks ="))
         .collect::<Vec<_>>()
         .join("\n");
     out.push('\n');
@@ -156,6 +156,7 @@ impl Workspace {
         self.apply_theme(window, cx);
         self.settings_fields_refresh(window, cx);
         self.pipe_talk_sync(window, cx);
+        self.tracks_settings(cx);
         self.warn(&problems, cx);
         cx.notify();
     }

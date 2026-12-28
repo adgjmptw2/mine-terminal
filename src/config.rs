@@ -409,6 +409,10 @@ pub struct Orchestration {
     pub progress_chat: bool,
     /// The OpenCode model that writes their lines ("provider/model"); "": mine picks a small one.
     pub chat_model: String,
+    /// Who worked when, at the foot of mine-native's wide sidebar (its `tracks`).
+    pub show_tracks: bool,
+    /// "today" (a row for each AI: today, and the last 15 minutes wider) or "one" (all of them in one lane).
+    pub tracks_style: String,
 }
 
 impl Default for Orchestration {
@@ -425,17 +429,20 @@ impl Default for Orchestration {
             max_fix_rounds: 2,
             progress_chat: true,
             chat_model: String::new(),
+            show_tracks: false,
+            tracks_style: "today".into(),
         }
     }
 }
 
-const ORCH_CHOICES: [(&str, &[&str]); 6] = [
+const ORCH_CHOICES: [(&str, &[&str]); 7] = [
     ("plan_mode", &["auto", "always", "never"]),
     ("plan_depth", &["auto", "high", "xhigh"]),
     ("coder", &["auto", "opus"]),
     ("code_effort", &["auto", "high", "xhigh"]),
     ("review", &["auto", "astra", "astra+neon", "neon"]),
     ("astra_effort", &["high", "xhigh"]),
+    ("tracks_style", &["today", "one"]),
 ];
 
 /// An OpenCode model's name as the group chat may use it (it goes on a command line): "" or "provider/model", ASCII
@@ -462,7 +469,7 @@ fn astra_model_ok(m: &str) -> Option<String> {
 /// second bad value through).
 fn check_orchestration_value(key: &str, v: &serde_json::Value) -> Result<(), String> {
     let ok = match key {
-        "allow_carbon" | "progress_chat" => v.is_boolean(),
+        "allow_carbon" | "progress_chat" | "show_tracks" => v.is_boolean(),
         "max_fix_rounds" => v.as_i64().is_some_and(|n| (1..=3).contains(&n)),
         "astra_model" => v.as_str().and_then(astra_model_ok).is_some(),
         "chat_model" => v.as_str().is_some_and(chat_model_ok),
@@ -498,6 +505,10 @@ fn orchestration_from(t: Option<&toml::Value>, warnings: &mut Vec<String>) -> Or
                 o.progress_chat = *b;
                 true
             }
+            ("show_tracks", toml::Value::Boolean(b)) => {
+                o.show_tracks = *b;
+                true
+            }
             ("max_fix_rounds", toml::Value::Integer(n)) => {
                 o.max_fix_rounds = u32::try_from(*n).unwrap_or(0);
                 true
@@ -512,9 +523,10 @@ fn orchestration_from(t: Option<&toml::Value>, warnings: &mut Vec<String>) -> Or
                     "astra_model" => o.astra_model = s.clone(),
                     "chat_model" => o.chat_model = s.trim().to_string(),
                     "astra_effort" => o.astra_effort = s.clone(),
+                    "tracks_style" => o.tracks_style = s.clone(),
                     _ => {}
                 }
-                !matches!(k, "allow_carbon" | "progress_chat" | "max_fix_rounds")
+                !matches!(k, "allow_carbon" | "progress_chat" | "show_tracks" | "max_fix_rounds")
             }
             _ => false,
         };
@@ -541,6 +553,7 @@ pub fn validate_orchestration(o: &mut Orchestration, warnings: &mut Vec<String>)
     pick("code_effort", &mut o.code_effort, &["auto", "high", "xhigh"], &d.code_effort);
     pick("review", &mut o.review, &["auto", "astra", "astra+neon", "neon"], &d.review);
     pick("astra_effort", &mut o.astra_effort, &["high", "xhigh"], &d.astra_effort);
+    pick("tracks_style", &mut o.tracks_style, &["today", "one"], &d.tracks_style);
     match astra_model_ok(&o.astra_model) {
         Some(m) => o.astra_model = m,
         None => {
@@ -614,6 +627,7 @@ pub fn default_keys() -> BTreeMap<String, Keys> {
     k.insert("search".into(), one("Ctrl+Shift+K"));
     k.insert("toggle-chat".into(), one("Ctrl+Shift+L"));
     k.insert("toggle-pipeline".into(), one(""));
+    k.insert("toggle-tracks".into(), one(""));
     // Starting an agent has no key of its own (none taken from the shell); set one if you like.
     for a in ["new-claude", "new-codex", "new-agy", "new-opencode", "home"] {
         k.insert(a.into(), one(""));
@@ -851,6 +865,8 @@ pub fn default_file() -> String {
     s += &format!("max_fix_rounds = {}\nprogress_chat = {}\n", o.max_fix_rounds, o.progress_chat);
     s += "# 그 말을 쓸 OpenCode 모델: \"\"이면 알아서 고름, 아니면 `opencode models`에 나온 이름\n";
     s += &format!("chat_model = {}\n", toml_str(&o.chat_model));
+    s += "# 펼친 사이드바에 어떤 AI가 언제 일했는지 보일지 / 모양: \"today\"(오늘 전체와 최근 15분), \"one\"(한 줄로 모으기)\n";
+    s += &format!("show_tracks = {}\ntracks_style = {}\n", o.show_tracks, toml_str(&o.tracks_style));
     s
 }
 
@@ -1003,6 +1019,11 @@ mod tests {
         );
         assert_eq!(bad.config.orchestration, Orchestration::default());
         assert_eq!(bad.warnings.len(), 4, "{:?}", bad.warnings);
+        assert!(!Orchestration::default().show_tracks, "off until chosen");
+        let t = parse("[orchestration]\nshow_tracks = true\ntracks_style = \"one\"\n", None);
+        assert!(t.warnings.is_empty() && t.config.orchestration.show_tracks && t.config.orchestration.tracks_style == "one");
+        let t = parse("[orchestration]\nshow_tracks = \"on\"\ntracks_style = \"two\"\n", None);
+        assert_eq!((t.warnings.len(), t.config.orchestration), (2, Orchestration::default()));
         let zero = parse("[orchestration]\nmax_fix_rounds = 0\nastra_model = \"\"\n", None);
         assert_eq!((zero.config.orchestration.max_fix_rounds, zero.config.orchestration.astra_model.as_str()), (2, "gpt-6.3-astra"));
     }

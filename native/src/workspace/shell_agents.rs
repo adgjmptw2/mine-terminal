@@ -157,6 +157,7 @@ impl Workspace {
         p.agent = None;
         p.agent_pid = None;
         p.note = None;
+        p.session = None;
         p.note_looked = None;
         p.note_last = None;
         p.note_misses = 0;

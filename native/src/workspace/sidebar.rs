@@ -55,8 +55,8 @@ impl Workspace {
         if tabs.is_empty() { self.ws_branch.get(id).cloned() } else { focused.chain(any).find_map(|p| p.branch.clone()) }
     }
 
-    pub(super) fn render_side(&mut self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.sidebar_wide { self.render_wide(cx) } else { self.render_rail(cx) }
+    pub(super) fn render_side(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.sidebar_wide { self.render_wide(window, cx) } else { self.render_rail(cx) }
     }
 
     fn render_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -126,7 +126,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_wide(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_wide(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div().id("side-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(4.));
         for s in &self.spaces {
             let tabs: Vec<&Tab> = self.tabs.iter().filter(|t| t.ws == s.id).collect();
@@ -333,6 +333,7 @@ impl Workspace {
             .child(launch)
             .child(head)
             .child(list)
+            .children(self.render_tracks(window, cx))
             .child(foot)
             .into_any_element()
     }

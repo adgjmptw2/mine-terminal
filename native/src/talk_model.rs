@@ -356,19 +356,27 @@ fn inside<'a>(s: &'a str, tag: &str) -> &'a str {
     s.split_once(&open).and_then(|(_, r)| r.split_once(&close)).map_or("", |(x, _)| x.trim())
 }
 
-/// The other AI a command starts, and what for: `codex exec` / `codex review` (ChatGPT), `agy` or `gemini` given a
-/// prompt (Gemini). `about`: the tool's own description of the command.
-pub fn called(command: &str, about: &str) -> Vec<(&'static str, &'static str)> {
+/// What of a command is run: without the text it writes into files (heredocs, PowerShell's here-strings), its broken
+/// lines joined.
+pub fn run_part(command: &str) -> String {
     static HEREDOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<<-?\s*["']?(\w+)["']?"#).unwrap());
-    static CODEX: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(?im)(?:^|[\s;&|("'/\\])codex(?:\.cmd|\.exe)?["']?(?:\s+-{1,2}[\w-]+(?:[= ]\S+)?)*?\s+(?:exec|review)\b"#).unwrap());
-    static GEMINI: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(?im)(?:^|[\s;&|("'/\\])(?:agy|gemini)(?:\.cmd|\.exe)?["']?(?:\s[^\n]*?)?\s(?:-p|--print|--prompt)\b"#).unwrap());
-    // Text written into a file by the command is not run.
     let mut code = String::new();
     let mut until: Option<String> = None;
     // A line that ends with a backslash goes on.
-    for l in command.replace("\\\r\n", " ").replace("\\\n", " ").lines() {
+    let joined = command.replace("\\\r\n", " ").replace("\\\n", " ");
+    let lines: Vec<&str> = joined.lines().collect();
+    // Where a here-string ends, and with what.
+    let mut here: Option<(usize, &str)> = None;
+    for (i, &l) in lines.iter().enumerate() {
+        let mut l = l;
+        if let Some((end, close)) = here {
+            if i < end {
+                continue;
+            }
+            // What comes after it on its last line is run.
+            l = &l[close.len()..];
+            here = None;
+        }
         if let Some(end) = &until {
             if l.trim() == end {
                 until = None;
@@ -376,23 +384,41 @@ pub fn called(command: &str, about: &str) -> Vec<(&'static str, &'static str)> {
             continue;
         }
         until = HEREDOC.captures(l).map(|c| c[1].to_string());
+        let close = if l.trim_end().ends_with("@'") { "'@" } else if l.trim_end().ends_with("@\"") { "\"@" } else { "" };
+        if until.is_none() && !close.is_empty() {
+            here = lines.iter().skip(i + 1).position(|n| n.starts_with(close)).map(|n| (i + 1 + n, close));
+        }
         code.push_str(l);
         code.push('\n');
     }
-    let kind = {
-        let of = |t: &str| {
-            let t = t.to_lowercase();
-            let has = |w: &[&str]| w.iter().any(|w| t.contains(w));
-            if has(&["review", "critique", "검수", "검토", "리뷰", "verify", "re-check", "recheck"]) {
-                Some("review")
-            } else if has(&["plan", "기획", "계획", "설계", "design"]) {
-                Some("plan")
-            } else {
-                None
-            }
-        };
-        of(about).or_else(|| of(&code)).unwrap_or("help")
+    code
+}
+
+/// What a command asks another AI for: "review", "plan" or "help", by the tool's own description, else its words.
+pub fn purpose(code: &str, about: &str) -> &'static str {
+    let of = |t: &str| {
+        let t = t.to_lowercase();
+        let has = |w: &[&str]| w.iter().any(|w| t.contains(w));
+        if has(&["review", "critique", "검수", "검토", "리뷰", "verify", "re-check", "recheck"]) {
+            Some("review")
+        } else if has(&["plan", "기획", "계획", "설계", "design"]) {
+            Some("plan")
+        } else {
+            None
+        }
     };
+    of(about).or_else(|| of(code)).unwrap_or("help")
+}
+
+/// The other AI a command starts, and what for: `codex exec` / `codex review` (ChatGPT), `agy` or `gemini` given a
+/// prompt (Gemini). `about`: the tool's own description of the command.
+pub fn called(command: &str, about: &str) -> Vec<(&'static str, &'static str)> {
+    static CODEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?im)(?:^|[\s;&|("'/\\])codex(?:\.cmd|\.exe)?["']?(?:\s+-{1,2}[\w-]+(?:[= ]\S+)?)*?\s+(?:exec|review)\b"#).unwrap());
+    static GEMINI: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?im)(?:^|[\s;&|("'/\\])(?:agy|gemini)(?:\.cmd|\.exe)?["']?(?:\s[^\n]*?)?\s(?:-p|--print|--prompt)\b"#).unwrap());
+    let code = run_part(command);
+    let kind = purpose(&code, about);
     let mut out = Vec::new();
     if GEMINI.is_match(&code) {
         out.push(("gemini", kind));

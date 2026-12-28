@@ -208,6 +208,7 @@ impl Workspace {
             let lines = p.engine.tail_lines(16);
             p.seen_gen = count;
             let note = self.claude_note(id);
+            self.tracks_known(id, cx);
             let Some(a) = self.panes.get_mut(&id).and_then(|p| p.agent.as_mut()) else { continue };
             // Output it did not hear of (hidden): it was not quiet after all.
             a.saw_output_at(at);
@@ -228,11 +229,12 @@ impl Workspace {
             return None;
         }
         if let Some((dir, pid, at)) = p.note.clone() {
-            let read = super::switch::read_note(&dir, pid, at).map(|s| s.busy.map(|b| (b, s.changed)));
+            let read = super::switch::read_note(&dir, pid, at).map(|s| (s.busy.map(|b| (b, s.changed)), s.id));
             let p = self.panes.get_mut(&id)?;
             match read {
-                Some(word) => {
+                Some((word, session)) => {
                     p.note_misses = 0;
+                    p.session = Some(session);
                     p.note_last = word;
                     return word;
                 }
@@ -243,6 +245,7 @@ impl Workspace {
                 }
                 None => {
                     p.note = None;
+                    p.session = None;
                     p.note_last = None;
                     p.note_misses = 0;
                 }
@@ -266,6 +269,7 @@ impl Workspace {
         let word = s.busy.map(|b| (b, s.changed));
         let p = self.panes.get_mut(&id)?;
         p.note = Some((s.dir.clone(), s.pid, at));
+        p.session = Some(s.id);
         p.note_last = word;
         p.note_misses = 0;
         word

@@ -38,6 +38,7 @@ fn words(id: &str) -> &'static str {
         "new-opencode" => "opencode go agent ai 에이전트 오픈코드",
         "toggle-chat" => "side chat claude codex ai talk 채팅 대화 사이드",
         "toggle-pipeline" => "pipeline agents jev neon astra carbon review plan orchestration 파이프라인 에이전트 검수 계획 대화",
+        "toggle-tracks" => "orchestration tracks timeline jev neon astra effort 오케스트레이션 트랙 추론 수준 사이드바",
         "home" => "home start 시작 첫 화면",
         _ => "",
     }

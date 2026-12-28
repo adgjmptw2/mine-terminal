@@ -197,6 +197,23 @@ pub fn photo_mark(size: f32, color: u32) -> AnyElement {
     .into_any_element()
 }
 
+/// The orchestration tracks' button icon: three lanes with their bars (a 16-unit drawing) at `size` px.
+pub fn tracks_mark(size: f32, color: u32) -> AnyElement {
+    use gpui::{Bounds, canvas, fill, point};
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let k = size / 16.;
+            for (x, y, w) in [(1.5, 3., 6.), (5.5, 7.2, 9.), (1.5, 11.4, 3.5), (8., 11.4, 5.)] {
+                window.paint_quad(fill(Bounds::new(point(b.origin.x + px(x * k), b.origin.y + px(y * k)), gpui::size(px(w * k), px(1.8 * k))), rgb(color)));
+            }
+        },
+    )
+    .flex_none()
+    .size(px(size))
+    .into_any_element()
+}
+
 /// mine's pipeline button icon (three joined circles, a 16-unit stroke drawing) at `size` px.
 pub fn pipe_mark(size: f32, color: u32) -> AnyElement {
     use gpui::{PathBuilder, canvas, point};

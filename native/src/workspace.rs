@@ -26,6 +26,7 @@ mod strip;
 mod shell_agents;
 mod switch;
 mod theme_panel;
+mod tracks;
 mod usage;
 mod usage_chips;
 mod wallpaper;
@@ -126,6 +127,8 @@ pub enum Action {
     ToggleChat,
     /// The pipeline panel (pipeline.rs).
     TogglePipeline,
+    /// The orchestration tracks in the sidebar (tracks.rs).
+    ToggleTracks,
     Copy,
     Paste,
     ScrollPageUp,
@@ -186,6 +189,8 @@ pub struct Pane {
     pub(super) probed: Option<std::time::Instant>,
     /// Its Claude Code's session note (config folder, pid, start), once found; and when it was last looked for.
     pub(super) note: Option<(std::path::PathBuf, u32, u64)>,
+    /// The session that note names (its log's name).
+    pub(super) session: Option<String>,
     pub(super) note_looked: Option<std::time::Instant>,
     /// The last word read from it, and reads that failed since (a note caught mid-write keeps the last word once).
     pub(super) note_last: Option<(bool, Option<f64>)>,
@@ -270,6 +275,8 @@ pub struct Workspace {
     /// The tab each workspace showed last (back to it on switching).
     ws_tab: HashMap<String, u32>,
     sidebar_wide: bool,
+    /// The orchestration tracks at the sidebar's foot (tracks.rs).
+    tracks: tracks::Panel,
     save_pending: bool,
     /// settings.toml's time and size when it was last read and applied (its watcher's echo of that is skipped).
     settings_seen: Option<(Option<std::time::SystemTime>, u64)>,
@@ -484,6 +491,7 @@ impl Workspace {
             active_ws: saved.active,
             ws_tab: HashMap::new(),
             sidebar_wide: saved.sidebar_expanded,
+            tracks: tracks::Panel::new(loaded.config.orchestration.show_tracks),
             save_pending: false,
             ws_file_unreadable,
             settings_seen: None,
@@ -613,6 +621,7 @@ impl Workspace {
         }
         self.procmon.set_active(front);
         self.git.set_active(front);
+        self.tracks_sync(cx);
         // The window going behind another (or back): the pane with the keyboard tells a program that asked (1004).
         if let Some(v) = self.focused().and_then(|id| self.view(id))
             && v.read(cx).focus_handle().is_focused(window)
@@ -841,6 +850,7 @@ impl Workspace {
                 draft: false,
                 agent_pid: None,
                 note: None,
+                session: None,
                 note_looked: None,
                 note_last: None,
                 note_misses: 0,
@@ -1337,6 +1347,7 @@ impl Workspace {
             Action::Palette(all) => self.toggle_palette(all, window, cx),
             Action::ToggleChat => self.toggle_chat(None, window, cx),
             Action::TogglePipeline => self.toggle_pipeline(None, window, cx),
+            Action::ToggleTracks => self.toggle_tracks(window, cx),
             Action::NewAgent(kind) => {
                 self.new_tab_kind(kind, window, cx);
             }

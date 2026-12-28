@@ -831,6 +831,13 @@ impl Workspace {
                     srow("대사 모델", None, vec![field(chat)]),
                 ],
             ),
+            self.settings_card(
+                Some("오케스트레이션 표시"),
+                vec![
+                    srow("어떤 AI가 언제 일했는지 보이기", Some("펼친 사이드바 아래쪽".into()), vec![self.sswitch("orchestration", "show_tracks", o.show_tracks, cx)]),
+                    srow("모양", None, vec![self.sseg("o-tracks", "orchestration", "tracks_style", o.tracks_style.clone(), &[("today", "오늘 + 최근 15분"), ("one", "한 줄로 모으기")], cx)]),
+                ],
+            ),
         ]
     }
 

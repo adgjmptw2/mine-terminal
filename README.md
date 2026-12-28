@@ -19,6 +19,15 @@ Rust(`x86_64-pc-windows-gnu`) + [wry](https://github.com/tauri-apps/wry)·[tao](
 - **왼쪽**: 기본은 40px 띠(작업 공간 아이콘과 상태 점, 추가, 펼치기, 설정). **Ctrl+Shift+B**로 펼친 사이드바
   (268px: 시작 단추, 작업 공간마다 폴더·브랜치와 탭 목록)와 오가며 마지막 상태를 기억. Ctrl+B는 Claude Code
   (백그라운드 실행)·tmux가 써서 피함.
+- **오케스트레이션 표시**(펼친 사이드바 아래쪽, 기본은 꺼짐. 설정 → 오케스트레이션, 탭 줄의 가로 막대 단추, 팔레트
+  "오케스트레이션 표시"로 켜고 끔. 단축키는 비어 있음): 어떤 AI가 언제 일했는지 막대로. 막대 높이는 추론 수준(low·high·
+  xhigh). 모양은 설정에서 둘 중 하나: **오늘 + 최근 15분**(기본. AI마다 한 줄, 세로선 오른쪽 15분은 더 넓게)과 **한 줄로
+  모으기**(맨 아래 띠가 Claude, 그 위에 부른 AI들, 맨 위 점이 추론 수준을 정한 때. 누르면 최근 90분과 오늘을 오감).
+  하루는 새벽 5시에 바뀌고 왼쪽 끝은 그날 처음 일한 때. Jev 줄은 추론 수준을 정한 때와 마지막 결정(Jev가 아니라 headroom의
+  규칙이 정했으면 "규칙"). 고른 칸의 Claude Code 세션 것을 보이고, 홈이나 셸 칸에서는 모든 세션을 합침. Claude Code의 세션
+  기록(`~\.claude\projects`)에서 시각·모델 이름·추론 수준만 읽고 부탁한 글과 답은 갖고 있지 않으며 어디에도 보내지 않음.
+  안 보이거나 mine이 뒤에 있으면 읽기를 쉼. 창이 640px보다 낮으면 숨음. 끝을 알 수 없는 일은 20분 뒤 지움. 따로 만든 실행
+  파일로 감싸 부른 AI는 못 알아봄.
 - **칸**: 둥근 카드와 머리줄 — 셸·에이전트 이름, 기본이 아닌 계정, 시작 폴더, git 브랜치(`.git/HEAD`만 읽음,
   git 실행 안 함. mine이 앞에 있는 동안 3초마다 다시 읽어 `git switch`가 바로 보임, 뒤에 있으면 쉼, 시작 폴더 기준),
   **CPU·메모리**(그 칸의 셸과 그 아래 프로세스. CPU는 PC 전체 대비 = 작업 관리자 기준, 메모리는
@@ -229,6 +238,7 @@ node --test ui/tests/*.mjs     # 페이지 (화면 없는 부분)
 | `chat` | 사이드 채팅: 답·권한·질문 카드·중지·이어 하기, Codex, 비밀 질문 | `NOOK_CHAT_CMD_CLAUDE=node tests\fixtures\fake-claude-chat.mjs`, `NOOK_CHAT_CMD_CODEX=node tests\fixtures\fake-codex-chat.mjs` |
 | `pipeline` | 파이프라인 패널(단톡방): 작업 목록·안 읽음 점·말풍선·입력 중 표시·브리프 읽기·채팅과 번갈아·닫으면 읽기 멈춤 | `NOOK_PIPELINE_EVENTS=<tests\fixtures\pipeline\events.template.jsonl의 {DIR}를 그 폴더로, {NOW}를 지금 시각(yyyy-MM-dd HH:mm:ss)으로 바꾼 파일>` |
 | `talk`(mine-native) | 단톡방이 스크립트 없이 이야기함: 연결 전·후, 가려서 보내기, 셋의 대사, 실패하면 쉼, 닫으면 멈춤 | `native\scripts\regress.ps1 -Only talk`(가짜 Claude와 `tests\fixtures\fake-opencode.mjs`) |
+| `tracks`(mine-native) | 오케스트레이션 표시: 기본은 꺼짐, 켜면 설정에 남음, 두 모양, 칸을 옮기면 그 세션 것으로, 셸·홈에서는 모두 합쳐서, 누가 정했는지, 끄면 남는 것 없음 | `native\scripts\regress.ps1 -Only tracks`(가짜 Claude 두 개) |
 | `idle3` | 탭 3개로 쉬기(끝나지 않음) | `scripts\measure.ps1`용 |
 
 시험 실행은 사용량(`NOOK_SMOKE_USAGE=1`)과 초기화권(`NOOK_SMOKE_RESETS=1`)을 켤 때만 읽음. 창 없이 확인하는

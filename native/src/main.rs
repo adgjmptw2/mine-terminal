@@ -42,6 +42,7 @@ mod text_area;
 mod text_input;
 mod theme;
 mod titlebar;
+mod tracks;
 mod wallpaper_seed;
 mod workspace;
 mod workspace_model;

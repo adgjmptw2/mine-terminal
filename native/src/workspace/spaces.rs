@@ -222,6 +222,9 @@ impl Workspace {
     /// Ctrl+Shift+B: the narrow strip or the wide sidebar.
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_wide = !self.sidebar_wide;
+        // (It hangs from a pane's header, which moves.)
+        self.close_programs(cx);
+        self.tracks_sync(cx);
         self.save_soon(cx);
         self.refocus(window, cx);
         cx.notify();

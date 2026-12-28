@@ -132,6 +132,27 @@ pub fn start(ws: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
                 "pipeline" => pipeline(cx, &ws, &e).await,
                 #[cfg(not(feature = "company"))]
                 "talk" => talk_smoke(cx, &ws, &e).await,
+                #[cfg(not(feature = "company"))]
+                "tracks" => tracks_smoke(cx, &ws, id, &e).await,
+                // This PC's own sessions, for a picture (reads today's part of their logs).
+                #[cfg(not(feature = "company"))]
+                "look-tracks-settings" => {
+                    act(cx, &ws, |w, win, cx| {
+                        win.resize(gpui::size(gpui::px(1100.), gpui::px(1040.)));
+                        w.open_settings(Some("orchestration"), win, cx)
+                    });
+                    return;
+                }
+                #[cfg(not(feature = "company"))]
+                "look-tracks" | "look-tracks-one" => {
+                    tracks_style(if smoke::name() == Some("look-tracks") { "today" } else { "one" });
+                    wait(cx, 1000).await;
+                    act(cx, &ws, |w, win, cx| {
+                        win.resize(gpui::size(gpui::px(1500.), gpui::px(1000.)));
+                        w.run(Action::ToggleTracks, win, cx)
+                    });
+                    return;
+                }
                 #[cfg(feature = "company")]
                 "company" => company(cx, &ws, &e).await,
                 #[cfg(not(feature = "company"))]
@@ -508,6 +529,12 @@ async fn programs(cx: &mut Cx, ws: &WeakEntity<Workspace>, first: PaneId) {
     wait(cx, 100).await;
     click(cx, chip.center(), MouseButton::Left, 1, false);
     smoke::check(shut(cx), "the chip did not close its list");
+    // The sidebar moves the chip: the list does not stay behind.
+    click(cx, chip.center(), MouseButton::Left, 1, false);
+    smoke::check(until(cx, 3000, || !rows(cx).is_empty()).await, "the chip opened no list again");
+    act(cx, ws, |w, win, cx| w.toggle_sidebar(win, cx));
+    smoke::check(shut(cx), "the sidebar left the list where the chip was");
+    act(cx, ws, |w, win, cx| w.toggle_sidebar(win, cx));
 
     // An open port, five of one name in the job and one outside it.
     e.write(RUN.as_bytes());
@@ -817,6 +844,109 @@ async fn mem(cx: &mut Cx, ws: &WeakEntity<Workspace>, first: &Arc<Engine>) {
     smoke::set("first_tab_mb", a as f64 / 1048576.);
     smoke::set("per_tab_mb", per);
     smoke::check(per <= 4., format!("{per:.2} MB per extra tab (> 4 MB)"));
+}
+
+/// The look of the orchestration tracks as the settings window saves it (read again as any change of the file).
+#[cfg(not(feature = "company"))]
+fn tracks_style(style: &str) {
+    tracks_setting(serde_json::json!({ "tracks_style": style }));
+}
+
+#[cfg(not(feature = "company"))]
+fn tracks_setting(v: serde_json::Value) {
+    smoke::check(nook::config::patch_section(&nook::config::path(), "orchestration", v.as_object().unwrap()).is_ok(), format!("not saved: {v}"));
+}
+
+/// The orchestration tracks: two Claude Code sessions side by side in one tab, each pane's own shown as the focus
+/// moves (Alt+arrows, a click's focus), every session's together at home, and the switch.
+#[cfg(not(feature = "company"))]
+async fn tracks_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, shell: PaneId, e: &Arc<Engine>) {
+    use crate::tracks::{Span, View, Who};
+    use serde_json::{Value, json};
+    if nook::paths::env("FAKE_CLAUDE_SESSIONS").is_none() {
+        return smoke::check(false, "the tracks smoke needs its fake home (regress.ps1)");
+    }
+    prompt(cx, e).await;
+    let saved = || std::fs::read_to_string(nook::config::path()).unwrap_or_default();
+    act(cx, ws, |w, win, cx| w.toggle_sidebar(win, cx));
+    smoke::check(!read(cx, ws, |w| w.tracks_shown()).unwrap_or(true), "the tracks show before they were chosen");
+    act(cx, ws, |w, win, cx| w.toggle_sidebar(win, cx));
+    act(cx, ws, |w, win, cx| w.run(Action::ToggleTracks, win, cx));
+    smoke::check(read(cx, ws, |w| w.tracks_shown()).unwrap_or(false), "the switch did not widen the sidebar");
+    smoke::check(saved().contains("show_tracks = true"), "the switch was not kept");
+    let Some((a, _)) = agent_tab(cx, ws, Kind::Claude, "? for shortcuts").await else { return smoke::check(false, "no Claude tab") };
+    act(cx, ws, |w, win, cx| w.launch(Kind::Claude, true, win, cx));
+    let Some(b) = read(cx, ws, |w| w.focused()).flatten().filter(|b| *b != a) else { return smoke::check(false, "no second Claude beside it") };
+    let root = nook::accounts::Vendor::Claude.default_dir().join("projects");
+    let logs = || -> Vec<std::path::PathBuf> {
+        let dirs = std::fs::read_dir(&root).into_iter().flatten().flatten();
+        dirs.flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten()).map(|f| f.path()).filter(|f| f.extension().is_some_and(|x| x == "jsonl")).collect()
+    };
+    smoke::check(until(cx, 10000, || logs().len() == 2).await, format!("two session logs: {:?}", logs().len()));
+    let state = |cx: &Cx| read(cx, ws, |w| w.tracks_state()).unwrap_or_default();
+    let of = |cx: &Cx, id: &str| state(cx).0.as_deref() == Some(id);
+    let bars = |v: &Option<View>| -> Vec<usize> { v.as_ref().map_or(vec![], |v| v.rows.iter().map(|r| r.bars.len()).collect()) };
+    let ids: Vec<String> = logs().iter().map(|l| l.file_stem().unwrap().to_string_lossy().into_owned()).collect();
+    // Which log is whose: said by the focused pane's session.
+    let known = until(cx, 10000, || state(cx).0.is_some_and(|s| ids.contains(&s))).await;
+    let Some(of_b) = state(cx).0.filter(|_| known) else { return smoke::check(false, format!("the second pane's session: {:?} of {ids:?}", state(cx).0)) };
+    let Some(of_a) = ids.iter().find(|i| **i != of_b).cloned() else { return smoke::check(false, "one session in both") };
+    let add = |id: &str, ago: i64, mut v: Value| {
+        let s = crate::tracks::now_utc() / 1000 - ago;
+        let (y, m, d) = crate::resets_model::civil(s.div_euclid(86400));
+        let t = s.rem_euclid(86400);
+        v["timestamp"] = json!(format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z", t / 3600, t / 60 % 60, t % 60));
+        let log = logs().into_iter().find(|l| l.file_stem().is_some_and(|x| x.to_string_lossy() == id)).unwrap();
+        use std::io::Write;
+        writeln!(std::fs::OpenOptions::new().append(true).open(log).unwrap(), "{v}").unwrap();
+    };
+    let run = |id: &str, command: &str| json!({"type": "assistant", "effort": "xhigh", "message": {"model": "claude-opus-5-6", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}});
+    let back = |id: &str, s: &str| json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": s}]}});
+    // The first: decided, planned, over. The second: under review.
+    add(&of_a, 3000, json!({"type": "user", "message": {"content": "x"}}));
+    add(&of_a, 2900, run("r", "headroom route --task x --json"));
+    add(&of_a, 2899, back("r", r#"{"source":"jev","answers":{"need_plan":true,"plan_depth":"xhigh","code_depth":"high","review":"astra"}}"#));
+    add(&of_a, 2800, run("p", "agy --model gemini-4-neon-xhigh -p x"));
+    add(&of_a, 2500, back("p", "ok"));
+    add(&of_a, 2400, json!({"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "끝"}]}}));
+    add(&of_b, 400, run("v", "codex exec -m gpt-6.3-astra -c model_reasoning_effort=high x"));
+    smoke::check(until(cx, 12000, || of(cx, &of_b) && bars(&state(cx).1) == [0, 0, 1, 0]).await, format!("the second pane's: {:?}", state(cx)));
+    let v = state(cx).1.unwrap();
+    let gpt = v.rows.iter().find(|r| r.who == Who::Gpt).unwrap();
+    smoke::check((gpt.name.as_str(), gpt.on) == ("GPT-6.3 Astra", true) && gpt.say.starts_with("도움 high"), format!("at work: {gpt:?}"));
+    // Alt+Left: the pane on the left, and its session at once (drawn, not waited for).
+    act(cx, ws, |w, win, cx| w.run(Action::Focus(Side::Left), win, cx));
+    wait(cx, 200).await;
+    smoke::check(of(cx, &of_a) && bars(&state(cx).1) == [1, 2, 0, 0], format!("Alt+Left: {:?}", state(cx)));
+    smoke::check(state(cx).1.is_some_and(|v| v.decided == Some((true, "기획 xhigh · 코딩 high".into())) && v.marks.len() == 1), format!("who decided: {:?}", state(cx).1));
+    // A click focuses the pane it is on.
+    act(cx, ws, |w, win, cx| w.focus_pane(b, win, cx));
+    wait(cx, 200).await;
+    smoke::check(of(cx, &of_b), format!("the other pane: {:?}", state(cx).0));
+    // A shell's tab, and home: every session's.
+    act(cx, ws, |w, win, cx| w.go_to_pane(shell, win, cx));
+    wait(cx, 200).await;
+    smoke::check(state(cx).0.is_none() && bars(&state(cx).1) == [1, 2, 1, 0], format!("a shell: {:?}", state(cx)));
+    act(cx, ws, |w, win, cx| w.run(Action::Home, win, cx));
+    wait(cx, 200).await;
+    smoke::check(state(cx).0.is_none(), format!("home: {:?}", state(cx).0));
+    // The other look: all in one lane, a click between the last 90 minutes and today.
+    let span = |cx: &Cx| state(cx).1.map(|v| v.span);
+    smoke::check(span(cx) == Some(Span::Split), format!("the first look: {:?}", span(cx)));
+    tracks_style("one");
+    smoke::check(until(cx, 5000, || span(cx) == Some(Span::Recent)).await, format!("the other look: {:?}", span(cx)));
+    act(cx, ws, |w, _, cx| w.tracks_day(cx));
+    wait(cx, 200).await;
+    smoke::check(span(cx) == Some(Span::Day) && bars(&state(cx).1) == [1, 2, 1, 0], format!("a click: {:?}", state(cx).1));
+    // Off: nothing is left of it, and the sidebar stays as it is.
+    act(cx, ws, |w, win, cx| w.run(Action::ToggleTracks, win, cx));
+    wait(cx, 200).await;
+    let off = (read(cx, ws, |w| w.tracks_shown()), state(cx).1);
+    smoke::check(off == (Some(false), None) && saved().contains("show_tracks = false"), format!("off: {off:?}"));
+    // Turned on in the settings while the sidebar is narrow: it widens.
+    act(cx, ws, |w, win, cx| w.toggle_sidebar(win, cx));
+    tracks_setting(json!({ "show_tracks": true }));
+    smoke::check(until(cx, 5000, || read(cx, ws, |w| w.tracks_shown()).unwrap_or(false)).await, "on in the settings, but not to be seen");
 }
 
 async fn look(cx: &mut Cx, ws: &WeakEntity<Workspace>) {

@@ -77,6 +77,7 @@ impl Workspace {
             }
         }
         self.share_accounts(cx);
+        self.tracks_sync(cx);
     }
 
     /// `name` if `vendor` has such an account, else its default (or first) one.

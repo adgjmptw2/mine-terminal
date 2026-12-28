@@ -172,8 +172,8 @@ impl Workspace {
         let active_pos = self.active.and_then(|a| idx.iter().position(|&i| i == a));
         // What the tabs (and the ▾ button) share: the strip less 홈, its separator, +, the drag area and the buttons.
         // Children with a gap between each: 홈, the separator (with tabs), the tabs, +, the drag area, the chips and three
-        // buttons (the ▾ button counts its own gap in `more_w`); the pipeline and chat buttons (the company build: chat).
-        let round = if crate::COMPANY { 1. } else { 2. };
+        // buttons (the ▾ button counts its own gap in `more_w`); the tracks, pipeline and chat buttons (the company build: chat).
+        let round = if crate::COMPANY { 1. } else { 3. };
         let children = if n > 0 { 9. } else { 8. } + round;
         let fixed = 8. + 36. + if n > 0 { 9. } else { 0. } + 28. + titlebar::DRAG_MIN + 28. * round + 2. + 46. * 3. + titlebar::TAB_GAP * (children - 1.);
         let avail = f32::from(window.viewport_size().width) - fixed;
@@ -405,6 +405,23 @@ impl Workspace {
                     })),
             )
             .child(div().flex_1().min_w(px(titlebar::DRAG_MIN)).h_full().window_control_area(WindowControlArea::Drag))
+            .children((!crate::COMPANY).then(|| {
+                let on = self.tracks_shown();
+                div()
+                    .id("tracks-btn")
+                    .flex_none()
+                    .w(px(28.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .when(on, |d| d.bg(ink(0.08)))
+                    .hover(|s| s.bg(ink(0.08)))
+                    .child(crate::assets::tracks_mark(15., if on { c().accent } else { c().fg2 }))
+                    .tooltip(hint(self.tracks_hint()))
+                    .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.toggle_tracks(window, cx)))
+            }))
             .children((!crate::COMPANY).then(|| {
                 let on = self.pipe_open();
                 div()
