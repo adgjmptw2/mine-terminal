@@ -2501,7 +2501,8 @@ async fn pipeline(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
 
 /// talk: the group chat with no script behind it. A fake Claude tab keeps a session log, a fake OpenCode answers
 /// (tests/fixtures/fake-opencode.mjs): signed out, nothing is written and the panel says what to do; signed in, a
-/// request, Gemini asked for a plan and coming back, and the turn's end make a room where all three talk; what goes to
+/// request, Gemini asked for a plan and coming back, and the turn's end make a room where Claude and Gemini talk, then
+/// ChatGPT, whose review ends while Claude works; what goes to
 /// OpenCode holds no command, key or name; the room can be written to; an answer without lines three times rests, a
 /// tool used stops it, a room other scripts write is left alone, and nothing runs once the panel closes.
 #[cfg(not(feature = "company"))]
@@ -2539,6 +2540,7 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     };
     let ask = |id: &str, s: &str| json!({"type": "user", "uuid": id, "origin": {"kind": "human"}, "message": {"content": s}});
     let says = |s: &str| json!({"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": s}]}});
+    let tells = |s: &str| json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "text", "text": s}]}});
 
     // Never seen signed in and not answering: nothing is written.
     set("down");
@@ -2564,6 +2566,8 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     act(cx, ws, |w, win, cx| w.pipe_view(Some(format!("session:{session}")), win, cx));
     add(ask("u1", r"비밀번호는 hunter2!! 이고 C:\Users\hong\app 의 로그인 버그 고쳐줘"));
     add(json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "agy --model gemini-4-neon-xhigh --sandbox -p \"$T\" </dev/null", "description": "Ask Neon to plan the fix"}}]}}));
+    wait(cx, 1500).await;
+    smoke::check(runs().is_empty(), "talked before Claude said a word");
     let typing = until(cx, 6000, || st(cx).rows.first().is_some_and(|r| r.4 == "Gemini 입력 중…")).await;
     smoke::check(typing, format!("Gemini types while it plans: {:?}", st(cx).rows));
     smoke::check(room(cx).iter().any(|m| m.own && m.text.join(" ").contains("로그인 버그 고쳐줘")), "the user's request in the room");
@@ -2575,12 +2579,10 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     add(says("로그인 버그를 고쳤어요.\n```rust\nlet SECRET_CODE = 1;\n```"));
     smoke::check(until(cx, 6000, || st(cx).rows.first().is_some_and(|r| r.3 == "끝")).await, format!("the turn is over: {:?}", st(cx).rows));
     smoke::check(until(cx, 8000, || runs().iter().any(|c| c["input"].as_str().is_some_and(|s| s.contains("login.rs")))).await, "the end of the turn was not talked about");
-    let three = until(cx, 12000, || {
-        let r = room(cx);
-        ["claude", "chatgpt", "gemini"].iter().all(|w| r.iter().any(|m| m.who == *w && m.text.join(" ").contains(['정', '확', '벌'])))
-    })
-    .await;
-    smoke::check(three, format!("all three talk: {:?}", room(cx).iter().map(|m| (m.name, m.text.join(" "))).collect::<Vec<_>>()));
+    // Claude and Gemini, whose plan came back; ChatGPT had no part in it.
+    let talked = |cx: &Cx, w: &str| room(cx).iter().any(|m| m.who == w && m.text.join(" ").contains(['정', '확', '벌']));
+    let two = until(cx, 12000, || talked(cx, "claude") && talked(cx, "gemini")).await;
+    smoke::check(two && !talked(cx, "chatgpt"), format!("Claude and Gemini talk: {:?}", room(cx).iter().map(|m| (m.name, m.text.join(" "))).collect::<Vec<_>>()));
     smoke::check(!room(cx).iter().any(|m| m.note), "a note of Jev's in a room of mine's own");
     let sent = runs();
     smoke::set("asked", sent.len());
@@ -2597,6 +2599,18 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     act(cx, ws, |w, win, cx| w.pipe_send(win, cx));
     let shown = until(cx, 5000, || read(cx, ws, |w| w.engine(agent)).flatten().is_some_and(|e| e.screen_text().join("").contains("(단톡방) 고마워"))).await;
     smoke::check(shown, format!("the Claude tab got it: {:?}", st(cx).note));
+    // While Claude is at work: a review that ends, and what the user writes, both in the room.
+    let queued = |id: &str, mode: &str, kind: &str, s: &str| json!({"type": "attachment", "uuid": id, "attachment": {"type": "queued_command", "commandMode": mode, "origin": {"kind": kind}, "prompt": s}});
+    add(ask("u1b", "버튼도 봐줘"));
+    add(json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": "codex exec - < q.txt", "description": "Review the change"}}]}}));
+    add(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t3", "content": "Command running in background with ID: b1."}]}}));
+    smoke::check(until(cx, 6000, || st(cx).rows.first().is_some_and(|r| r.4 == "ChatGPT 입력 중…")).await, format!("ChatGPT types while it reviews: {:?}", st(cx).rows));
+    add(queued("q1", "task-notification", "task-notification", "<task-notification>\n<tool-use-id>t3</tool-use-id>\n<status>completed</status>\n<summary>ok</summary>\n</task-notification>"));
+    smoke::check(until(cx, 6000, || room(cx).iter().any(|m| m.who == "chatgpt" && m.meta.starts_with("검수"))).await, format!("a review that ended while Claude worked: {:?}", st(cx).rows));
+    add(queued("q2", "prompt", "human", "글자 크기도 봐줘"));
+    smoke::check(until(cx, 6000, || room(cx).iter().any(|m| m.own && m.text.join(" ").contains("글자 크기도"))).await, "what the user wrote while Claude worked is not in the room");
+    add(says("버튼과 글자 크기를 고쳤어요."));
+    smoke::check(until(cx, 12000, || talked(cx, "chatgpt")).await, format!("ChatGPT talks of its review: {:?}", room(cx).iter().map(|m| (m.name, m.text.join(" "))).collect::<Vec<_>>()));
     // Claude's own log has it too: not said twice in the room.
     add(ask("u2", "(단톡방) 고마워"));
     wait(cx, 2500).await;
@@ -2611,6 +2625,7 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     // The room goes on while the talk rests; the rest holds when the panel is opened again; what was not told is told
     // after it.
     add(ask("u2b", "쉬는 동안 부탁한 일"));
+    add(tells("쉬는 동안의 일을 봅니다"));
     smoke::check(until(cx, 5000, || written().iter().any(|v| v["turn"] == "u2b" && v["actor"] == "user")).await, "the room stopped with the talk");
     act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(false), win, cx));
     act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
@@ -2627,6 +2642,7 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     smoke::check(until(cx, 15000, || st(cx).talk == State::Resting).await, format!("resting after three refusals: {:?}", st(cx).talk));
     smoke::check(runs().len() == n + 3, format!("{} questions refused before the rest", runs().len() - n));
     add(ask("u2c", "로그인이 풀린 동안 부탁한 일"));
+    add(tells("풀린 동안의 일을 봅니다"));
     wait(cx, 2500).await;
     smoke::check(!written().iter().any(|v| v["turn"] == "u2c"), "written in a rest that began with a refused sign-in");
     set("ok");

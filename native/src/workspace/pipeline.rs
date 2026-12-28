@@ -1806,7 +1806,7 @@ impl Workspace {
             ),
             S::Ready(_) => (
                 "대화방이 준비됐어요",
-                "Claude 탭에서 일을 시키면 Claude·ChatGPT·Gemini가 여기서 이야기해요. 부탁한 말의 앞부분과 한 일 요약이 OpenCode로 가요. 코드는 보내지 않고, 비밀번호처럼 보이는 것은 가려요.".into(),
+                "Claude 탭에서 일을 시키면 Claude·ChatGPT·Gemini가 여기서 이야기해요. 부탁한 말과 Claude가 한 말의 앞부분, 고친 파일 이름이 OpenCode로 가요. 코드는 보내지 않고, 비밀번호처럼 보이는 것은 가려요.".into(),
                 vec![],
                 vec![],
             ),

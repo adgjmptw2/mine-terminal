@@ -167,6 +167,8 @@ struct Follow {
     s: Session,
     /// How it stood when OpenCode was asked: the turn, and Claude at work.
     asked: (String, bool),
+    /// An answer had nothing to show, and it stood like this: asked once more, not again and again.
+    again: (String, bool),
     /// Its log so far has been read.
     primed: bool,
     /// When to talk about what is new.
@@ -371,6 +373,7 @@ impl Room {
                         looked: None,
                         gone: None,
                         asked: Default::default(),
+                        again: Default::default(),
                         tail: Tail::default(),
                         s: Session::default(),
                         primed: false,
@@ -605,7 +608,7 @@ impl Room {
     }
 
     fn midway(&self, f: &mut Follow) {
-        if f.due.is_none() && f.s.open && f.s.tools >= MIDWAY_TOOLS && f.since.elapsed() >= MIDWAY {
+        if f.due.is_none() && f.s.open && f.s.has_words() && f.s.tools >= MIDWAY_TOOLS && f.since.elapsed() >= MIDWAY {
             f.due = Some(Instant::now());
         }
     }
@@ -639,7 +642,10 @@ impl Room {
         let going = f.s.open || !f.s.steps.is_empty();
         let known = told.turns.contains(&f.s.turn);
         (f.begun, f.over) = (!told.turns.is_empty(), told.done);
+        // What was done while the panel was closed goes nowhere, with a later question neither.
+        f.s.keep_before(|turn| told.turns.iter().any(|t| t == turn));
         if !known && !going && f.s.over_at.is_none_or(|t| now_utc() - t > FRESH_MS) {
+            f.s.untold = true;
             return;
         }
         if !known {
@@ -672,7 +678,8 @@ impl Room {
             }
             k.good.as_ref().is_none_or(|g| g.2.elapsed() >= STILL_GOOD)
         };
-        let ready = |f: &Follow| f.due.filter(|d| *d <= now && f.out.is_empty() && f.talked.is_none_or(|t| now - t >= paced(ROOM_GAP)));
+        // Not before Claude has said something about it.
+        let ready = |f: &Follow| f.due.filter(|d| *d <= now && f.s.has_words() && f.out.is_empty() && f.talked.is_none_or(|t| now - t >= paced(ROOM_GAP)));
         let Some(id) = self.follow.iter().filter_map(|(id, f)| Some((ready(f)?, id))).min().map(|x| x.1.clone()) else { return };
         if stale {
             return self.look_again();
@@ -682,10 +689,7 @@ impl Room {
         let Some(f) = self.follow.get_mut(&id) else { return };
         f.due = None;
         (f.talked, f.since) = (Some(now), now);
-        if !f.s.has_news() && f.s.request.is_empty() {
-            return;
-        }
-        let facts = f.s.facts(&recent);
+        let (facts, cast) = f.s.facts(&recent, now_utc());
         f.asked = (f.s.turn.clone(), f.s.open);
         self.asking = true;
         {
@@ -696,7 +700,7 @@ impl Room {
         }
         let (tx, model, stop) = (self.tx.clone(), model.to_string(), Arc::clone(&self.stop));
         let _ = std::thread::Builder::new().name("talk-ask".into()).spawn(move || {
-            let r = ask(&model, &facts, &recent, &stop);
+            let r = ask(&model, &facts, &recent, &cast, &stop);
             let _ = tx.send(Cmd::Answer(id, r));
         });
     }
@@ -710,6 +714,11 @@ impl Room {
             f.talked = Some(now);
             match &r {
                 _ if f.s.cut => f.s.shown(),
+                Ok(lines) if on && !f.late() && lines.is_empty() && f.again != f.asked => {
+                    f.again = f.asked.clone();
+                    f.s.give_back();
+                    f.due = Some(now);
+                }
                 Ok(lines) if on && !f.late() => {
                     f.s.shown();
                     f.out.extend(lines.iter().cloned());
@@ -971,7 +980,7 @@ fn strip_ansi(s: &str) -> String {
     ESC.replace_all(s, "").into_owned()
 }
 
-fn ask(model: &str, facts: &str, recent: &VecDeque<(String, String)>, stop: &AtomicBool) -> Result<Lines, Fail> {
+fn ask(model: &str, facts: &str, recent: &VecDeque<(String, String)>, cast: &[&str], stop: &AtomicBool) -> Result<Lines, Fail> {
     if !tm::model_ok(model) {
         return Err(Fail::Other("a model name that is none".into()));
     }
@@ -993,8 +1002,7 @@ fn ask(model: &str, facts: &str, recent: &VecDeque<(String, String)>, stop: &Ato
         let sign_in = ["unauthorized", "401", "credential", "not authenticated", "api key"].iter().any(|w| low.contains(w));
         return Err(if sign_in { Fail::SignIn } else { Fail::Other(tm::scrub(error)) });
     }
-    let lines = tm::lines_of(&p.text, recent);
-    if lines.is_empty() { Err(Fail::Other("an answer without lines".into())) } else { Ok(lines) }
+    tm::lines_of(&p.text, recent, cast).ok_or_else(|| Fail::Other("an answer without lines".into()))
 }
 
 /// A session's log; `all`: looked for in every project's folder when it is not in its own.
@@ -1025,6 +1033,49 @@ mod tests {
         assert!(!ran(false, r#"{"type":"error","error":{"message":"unknown option: --standalone"}}"#, ""), "it had begun");
         assert!(!ran(false, "FLAGS\n  --standalone  Run alone", "Unrecognized flag: --agent"), "the help names it, not the complaint");
         assert!(!ran(false, "", "network error"));
+    }
+
+    /// What the three would say of a real session, by the real OpenCode, to read next to what Claude said:
+    /// `NOOK_HOME=<empty folder> MINE_TALK_LOG=<a session's .jsonl> MINE_TALK_FROM=<2026-12-28T05:00> MINE_TALK_MAX=6
+    /// MINE_TALK_MODEL=<its model> cargo test real_session -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "asks the real OpenCode about a real session"]
+    fn real_session() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let max: usize = env("MINE_TALK_MAX").parse().unwrap_or(6);
+        let from = tm::utc_ms(&format!("{}:00.000Z", env("MINE_TALK_FROM"))).unwrap_or(0);
+        let (mut s, mut recent, mut due, mut n) = (Session::default(), VecDeque::new(), false, 0);
+        for v in std::fs::read_to_string(env("MINE_TALK_LOG")).expect("MINE_TALK_LOG").lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+            let acts = s.take(&v);
+            due |= !acts.is_empty();
+            let at = v["timestamp"].as_str().and_then(tm::utc_ms).unwrap_or(0);
+            if acts.contains(&Act::Asked) && at >= from {
+                recent.push_back(("user".to_string(), s.request.clone()));
+            }
+            if !due || !s.has_words() || at < from {
+                continue;
+            }
+            due = false;
+            let (facts, cast) = s.facts(&recent, at + 5_000);
+            s.shown();
+            println!("\n===== {}\n{facts}\n-----", v["timestamp"].as_str().unwrap_or(""));
+            match ask(&env("MINE_TALK_MODEL"), &facts, &recent, &cast, &AtomicBool::new(false)) {
+                Ok(lines) => {
+                    for (who, say) in lines {
+                        println!("  > {who}: {say}");
+                        recent.push_back((who.to_string(), say));
+                    }
+                }
+                Err(e) => println!("  > (no answer: {e:?})"),
+            }
+            while recent.len() > tm::RECENT {
+                recent.pop_front();
+            }
+            n += 1;
+            if n >= max {
+                break;
+            }
+        }
     }
 
     /// With the real OpenCode of whoever runs it, on a made-up session (three or four short questions to its model):
@@ -1064,10 +1115,12 @@ mod tests {
             }
             std::thread::sleep(Duration::from_secs(6));
         };
+        add(json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "text", "text": "창이 하얘지는 까닭부터 찾아볼게요."}]}}));
         wait(1);
         add(tool("t1", "Bash", json!({"command": "agy --model x -p \"$T\"", "description": "Ask for a plan"})));
         std::thread::sleep(Duration::from_secs(3));
         add(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "plan", "is_error": false}]}}));
+        add(json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "text", "text": "계획을 받았어요. 글자만 다시 그리게 고칩니다."}]}}));
         wait(said() + 1);
         add(tool("t2", "Edit", json!({"file_path": r"C:\work\app\src\settings.rs", "old_string": "a", "new_string": "b"})));
         add(json!({"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "글꼴을 바꿀 때 창 전체를 다시 그리던 것을 글자만 다시 그리게 고쳤어요. 이제 하얘지지 않아요."}]}}));
