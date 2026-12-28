@@ -150,7 +150,8 @@ foreach ($n in $all) {
   }
   $out = Join-Path $base "$n.json"
   Remove-Item $out -ErrorAction SilentlyContinue
-  & (Join-Path $root 'scripts\hidden-run.ps1') -Exe $Exe -ArgLine "--smoke=$n --smoke-out=$out --smoke-timeout=80" -TimeoutSec 100 -Env $envs | Out-Null
+  $limit = if ($n -eq 'talk') { 140 } else { 80 }  # talk waits for its rests and its answers
+  & (Join-Path $root 'scripts\hidden-run.ps1') -Exe $Exe -ArgLine "--smoke=$n --smoke-out=$out --smoke-timeout=$limit" -TimeoutSec ($limit + 20) -Env $envs | Out-Null
   if (Test-Path $out) {
     $j = Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json
     $d = $j.detail

@@ -741,7 +741,12 @@ impl Room {
                 kept().stopped = true;
                 return self.set(State::Unsafe);
             }
-            Err(Fail::SignIn) => None,
+            Err(Fail::SignIn) => {
+                // Not connected until a look finds it so: nothing is written, not in a rest either.
+                let mut k = kept();
+                (k.connected, k.good) = (false, None);
+                None
+            }
             Err(Fail::Other(why)) => Some(why),
         };
         crate::log(&format!("talk: {}", why.as_deref().unwrap_or("not signed in")));

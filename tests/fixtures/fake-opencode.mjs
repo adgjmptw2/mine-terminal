@@ -3,6 +3,7 @@
 //   out      not signed in
 //   old      signed in, an older OpenCode: refuses --standalone and --archived
 //   garbage  signed in, answers with no lines in it
+//   expired  signed in as far as `auth list` knows, refused when it is asked
 //   down     ends badly whatever it is asked
 //   tool     signed in, uses a tool, and works on for 3 s before it answers (then "survived" is in the log)
 //   ok       signed in, answers (anything else)
@@ -43,6 +44,10 @@ if (args[0] === "auth") {
 } else if (args[0] === "models") {
   console.log("anthropic/claude-opus-5-6\nopencode/deepseek-v4.1-flash-free\nopencode-go/deepseek-v4.1-flash");
 } else if (args[0] === "run") {
+  if (mode === "expired") {
+    say({ type: "error", error: { name: "APIError", data: { message: "401 Unauthorized" } } });
+    process.exit(1);
+  }
   say({ type: "step_start", part: { type: "step-start" } });
   if (mode === "tool") {
     say({ type: "tool_use", part: { type: "tool", tool: "shell", state: { status: "completed" } } });

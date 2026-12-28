@@ -2238,6 +2238,21 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     act(cx, ws, |w, _, cx| w.pipe_talk_again(cx));
     smoke::check(until(cx, 8000, || matches!(st(cx).talk, State::Ready(_))).await, "ready again");
     smoke::check(until(cx, 12000, || runs().last().is_some_and(|c| c["input"].as_str().is_some_and(|s| s.contains("쉬는 동안")))).await, "what happened during the rest was not told");
+    // Refused as not signed in until it rests: not connected, so nothing is written, until it is again.
+    wait(cx, 4000).await;
+    set("expired");
+    let n = runs().len();
+    add(says("로그인이 풀리기 전에 끝낸 일"));
+    smoke::check(until(cx, 15000, || st(cx).talk == State::Resting).await, format!("resting after three refusals: {:?}", st(cx).talk));
+    smoke::check(runs().len() == n + 3, format!("{} questions refused before the rest", runs().len() - n));
+    add(ask("u2c", "로그인이 풀린 동안 부탁한 일"));
+    wait(cx, 2500).await;
+    smoke::check(!written().iter().any(|v| v["turn"] == "u2c"), "written in a rest that began with a refused sign-in");
+    set("ok");
+    act(cx, ws, |w, _, cx| w.pipe_talk_again(cx));
+    smoke::check(until(cx, 8000, || matches!(st(cx).talk, State::Ready(_))).await, "ready after the refusals");
+    smoke::check(until(cx, 5000, || written().iter().any(|v| v["turn"] == "u2c" && v["actor"] == "user")).await, "what was asked meanwhile is not in the room");
+    smoke::check(until(cx, 12000, || runs().last().is_some_and(|c| c["input"].as_str().is_some_and(|s| s.contains("풀린 동안")))).await, "what was asked meanwhile was not told");
     // Stopped by the user: over, and not talked about.
     wait(cx, 2000).await;
     let n = runs().len();
