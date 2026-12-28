@@ -63,10 +63,23 @@ gemini: 파일을 세 개나? 하나, 둘… 어 진짜 세 개네!"#;
 
 /// `s` without what looks like a secret or says who the user is.
 pub fn scrub(s: &str) -> String {
+    // `s` with "[가림]" for each of these parts.
+    fn hide(s: &str, parts: &[(usize, usize)]) -> String {
+        let (mut out, mut at) = (String::new(), 0);
+        for &(from, to) in parts {
+            if from >= at {
+                out.push_str(&s[at..from]);
+                out.push_str("[가림]");
+            }
+            at = at.max(to);
+        }
+        out.push_str(&s[at..]);
+        out
+    }
     static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         [
             // A web address keeps its site only (its path and query can carry an id or a key).
-            (r"(?i)\b(https?://)(?:[^\s/@]*@)?([^\s/?#\[]*)[^\s]*", "$1$2"),
+            (WEB, "$1$2"),
             // Keys by their well-known beginnings.
             (r"(?i)\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abprs])[-_][A-Za-z0-9_\-]{8,}", "[가림]"),
             (r"\b(?:npm|hf|pat|key)_[A-Za-z0-9]{20,}", "[가림]"),
@@ -84,29 +97,42 @@ pub fn scrub(s: &str) -> String {
         .map(|(re, to)| (Regex::new(&re.replace(r"\b", r"(?-u:\b)")).unwrap(), to))
         .collect()
     });
-    // Only its beginning is ever shown, and looking through a very long line takes long: the rest goes, from a word's
-    // start on (half a key would not be known as one).
-    const LONGEST: usize = 4000;
+    // Only its beginning is ever shown, and looking through a very long line takes long: the rest goes, and with it the
+    // word that is cut and those before it, up to and with the first that has no digit (a number's parts may be written
+    // apart): half a key or half a number would not be known as one.
+    const LONGEST: usize = 2000;
     let s = match s.char_indices().nth(LONGEST) {
-        Some((end, _)) => &s[..s[..end].rfind(char::is_whitespace).unwrap_or(0)],
+        Some((end, _)) => {
+            let mut left = &s[..s[..end].rfind(char::is_whitespace).unwrap_or(0)];
+            while !left.is_empty() {
+                let at = left.trim_end().rfind(char::is_whitespace).unwrap_or(0);
+                let word = &left[at..];
+                left = &left[..at];
+                if !word.contains(char::is_numeric) {
+                    break;
+                }
+            }
+            left
+        }
         None => s,
     };
     // What stands after a name first: a rule below that takes the word after its own could take a name away from its
     // value.
-    let mut out = String::new();
-    let mut at = 0;
-    for (from, to) in secrets(s) {
-        if from >= at {
-            out.push_str(&s[at..from]);
-            out.push_str("[가림]");
-        }
-        at = at.max(to);
-    }
-    out.push_str(&s[at..]);
+    let mut out = hide(s, &secrets(s));
     for (re, to) in RULES.iter() {
         out = re.replace_all(&out, *to).into_owned();
     }
-    out
+    hide(&out, &runs(&out))
+}
+
+/// A web address: its beginning, its site (with its port), and all the rest up to a space.
+const WEB: &str = r"(?i)\b(https?://)(?:[^\s/@]*@)?([^\s/?#\[:=]*(?::\d{1,5}\b)?)[^\s]*";
+
+/// Long runs of letters and digits mixed (a hash, a token); a long plain word or a path stays.
+fn runs(s: &str) -> Vec<(usize, usize)> {
+    static RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_=\-]{24,}").unwrap());
+    let mixed = |t: &str| t.bytes().filter(u8::is_ascii_digit).count() >= 4 && t.bytes().any(|b| b.is_ascii_alphabetic());
+    RUN.find_iter(s).filter(|m| mixed(m.as_str())).map(|m| (m.start(), m.end())).collect()
 }
 
 /// Where secrets stand in `s`, by the name before them or by their looks: from, to, in order (some lie over others).
@@ -114,41 +140,82 @@ pub fn scrub(s: &str) -> String {
 /// taken up to the next word in Korean: a scheme ("Bearer", or one never heard of), another name and the value itself
 /// cannot be told apart.
 fn secrets(s: &str) -> Vec<(usize, usize)> {
-    const NAME: &str = r#"(?:pass(?:word|wd|phrase)?|pwd|secret(?:[ _-]?key)?|token|credential|authorization|(?:api|access)[ _-]?key|비밀번호|비번|암호|토큰|인증 ?키|API ?키)"#;
-    const WORD: &str = r#"(?:"[^"\n]*"\S*|'[^'\n]*'\S*|\S+)"#;
-    const MORE: &str = r#"(?:\s+(?:"[^"\n]*"\S*|'[^'\n]*'\S*|[^\s가-힣ㄱ-ㅎㅏ-ㅣ]\S*))*"#;
-    // With ":" or "=", up to a few words after the name ("secret key: x", "비밀번호 확인 값: x"): the value, and the same
-    // with more names before it ("비밀번호: 토큰: x").
-    static SET: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i){NAME}[^\n:=：]{{0,24}}?\s*[:=：]\s*(?P<v>{WORD}{MORE})"#)).unwrap());
+    const NAME: &str = r#"(?:pass(?:word|wd|phrase)?|pwd|secret|token|credential|authorization|(?:api|access)[ _-]?key|비밀번호|비번|암호|토큰|인증 ?키|API ?키)"#;
+    // A quote that is never closed goes on to the line's end.
+    const WORD: &str = r#"(?:"[^"\n]*(?:"\S*)?|'[^'\n]*(?:'\S*)?|\S+)"#;
+    const MORE: &str = r#"(?:\s+(?:"[^"\n]*(?:"\S*)?|'[^'\n]*(?:'\S*)?|[^\s가-힣ㄱ-ㅎㅏ-ㅣ]\S*))*"#;
+    static NAMES: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?i){NAME}")).unwrap());
+    // How far after a name its ":" or "=" may stand, in letters.
+    const FAR: usize = 28;
+    // After ":" or "=": the value, and the same with more names before it ("비밀번호: 토큰: x").
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)^\s*(?P<v>{WORD}{MORE})"#)).unwrap());
     static STACKED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(&format!(r#"(?i){NAME}[^\n:=：]{{0,24}}?\s*[:=：]\s*(?P<v>(?:{NAME}["']?[\s:=：]*|["']?[\w-]{{1,24}}["']?\s*[:=：]\s*)*{WORD}{MORE})"#)).unwrap());
+        LazyLock::new(|| Regex::new(&format!(r#"(?i)^\s*(?P<v>(?:{NAME}(?:[ _-]?key)?["']?[\s:=：]*|["']?[\w-]{{1,24}}["']?\s*[:=：]\s*)+{WORD}{MORE})"#)).unwrap());
     // "비밀번호는 x", "password is x", "--password x"; without any of these it may be no secret at all.
     static SAID: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(&format!(r#"(?i)(?:(?P<sure>--[\w-]*{NAME}|{NAME}["']?(?:\s*[은는이가을를]|\s+is))|{NAME}["']?)\s+(?P<set>[:=：]\s*)?(?P<v>{WORD}{MORE})"#)).unwrap());
+        LazyLock::new(|| Regex::new(&format!(r#"(?i)^["']?(?P<sure>\s*[은는이가을를]|\s+is)?\s+(?P<set>[:=：]\s*)?(?P<v>{WORD}{MORE})"#)).unwrap());
+    static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)^[ _-]?key").unwrap());
     // The word after a scheme, whatever it is, and the two after "Authorization:".
     static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?-u:\b)(?:bearer\s+\S+|authorization["']?\s*[:=：]\s*\S+(?:\s+\S+)?)"#).unwrap());
     // A telephone or a card number, its parts written apart: not half of it.
     static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)(?:01\d[- .]?\d{3,4}[- .]?\d{4}|(?:\d[ -]?){15,16})(?-u:\b)").unwrap());
-    static RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_=\-]{24,}").unwrap());
+    static SITE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&WEB.replace(r"\b", r"(?-u:\b)")).unwrap());
     static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(WORD).unwrap());
     let korean = |w: &str| w.starts_with(|c: char| matches!(c, '가'..='힣' | 'ㄱ'..='ㅣ'));
-    // A long run of letters and digits mixed (a hash, a token); a long plain word or a path stays.
-    let mixed = |t: &str| t.bytes().filter(u8::is_ascii_digit).count() >= 4 && t.bytes().any(|b| b.is_ascii_alphabetic());
-    let mut found: Vec<(usize, usize)> = RUN.find_iter(s).filter(|m| mixed(m.as_str())).map(|m| (m.start(), m.end())).collect();
-    for (re, set) in [(&*SET, true), (&*STACKED, true), (&*SAID, false)] {
-        let mut at = 0;
-        while let Some(c) = re.captures_at(s, at) {
-            let (all, v) = (c.get(0).unwrap(), c.name("v").unwrap());
-            if set || c.name("set").is_some() || c.name("sure").is_some() && !korean(v.as_str()) {
-                found.push((v.start(), v.end()));
+    let mut found = runs(s);
+    for c in SITE.captures_iter(s) {
+        // Of a web address who signs in, and all after the site. A run that is within it is a part of these, or stays
+        // until the end: it would take the site along.
+        let (all, by, site) = (c.get(0).unwrap(), c.get(1).unwrap(), c.get(2).unwrap());
+        found.retain(|r| r.0 < all.start() || r.1 > all.end());
+        found.extend([(by.end(), site.start()), (site.end(), all.end())].into_iter().filter(|p| p.0 < p.1));
+    }
+    let (mut at, mut looked) = (0, 0);
+    while let Some(n) = NAMES.find_at(s, at) {
+        // From the next letter on: a name may stand in what is taken here.
+        at = n.start() + n.as_str().chars().next().map_or(1, char::len_utf8);
+        let rest = &s[n.end()..];
+        // Every ":" and "=" up to a few words after the name ("secret key: x", "비밀번호 확인 값: x", "비밀번호: 새 값=x").
+        let (mut line_over, mut far) = (false, 0);
+        for (i, c) in rest.char_indices() {
+            if c.is_whitespace() {
+                line_over |= c == '\n';
+                continue;
+            }
+            far += 1;
+            if far > FAR + 1 || line_over && !matches!(c, ':' | '=' | '：') {
+                break;
+            }
+            if !matches!(c, ':' | '=' | '：') {
+                continue;
+            }
+            let from = n.end() + i + c.len_utf8();
+            // The name before this one was near enough to it, too.
+            if from <= looked {
+                continue;
+            }
+            looked = from;
+            for re in [&*VALUE, &*STACKED] {
+                found.extend(re.captures(&s[from..]).and_then(|c| c.name("v")).map(|v| (from + v.start(), from + v.end())));
+            }
+        }
+        let flag = s[..n.start()].rsplit(char::is_whitespace).next().is_some_and(|w| w.contains("--"));
+        // "secret key x", and "--password key": the key is the name's, or what follows it.
+        for end in [Some(n.end()), KEY.find(rest).map(|k| n.end() + k.end())].into_iter().flatten() {
+            if flag {
+                // Whatever comes after a flag is its value, "is" too.
+                found.extend(VALUE.captures(&s[end..]).and_then(|c| c.name("v")).filter(|v| v.start() > 0 && !korean(v.as_str())).map(|v| (end + v.start(), end + v.end())));
+            }
+            let Some(c) = SAID.captures(&s[end..]) else { continue };
+            let v = c.name("v").unwrap();
+            if c.name("set").is_some() || (flag || c.name("sure").is_some()) && !korean(v.as_str()) {
+                found.push((end + v.start(), end + v.end()));
             } else if let Some(w) =
                 // Only from what looks like a password on ("비밀번호 찾기 화면" and "token refresh" are ordinary words).
                 WORDS.find_iter(v.as_str()).take(2).find(|w| w.as_str().contains(|x: char| x.is_ascii_digit() || "!@#$%^&*\"'".contains(x)))
             {
-                found.push((v.start() + w.start(), v.end()));
+                found.push((end + v.start() + w.start(), end + v.end()));
             }
-            // From the next letter on: a name may stand in what was just taken.
-            at = all.start() + all.as_str().chars().next().map_or(1, char::len_utf8);
         }
     }
     let mut at = 0;
@@ -156,8 +223,18 @@ fn secrets(s: &str) -> Vec<(usize, usize)> {
         found.push((m.start(), m.end()));
         at = m.start() + 1;
     }
-    let half: Vec<_> = NUMBER.find_iter(s).map(|m| (m.start(), m.end())).filter(|n| found.iter().any(|f| f.0 < n.1 && n.0 < f.1)).collect();
-    found.extend(half);
+    // Digits side by side can be read as one number or another: all of them together.
+    let mut numbers: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while let Some(m) = NUMBER.find_at(s, at) {
+        match numbers.last_mut() {
+            Some(n) if m.start() < n.1 => n.1 = n.1.max(m.end()),
+            _ => numbers.push((m.start(), m.end())),
+        }
+        at = m.start() + m.as_str().chars().next().map_or(1, char::len_utf8);
+    }
+    numbers.retain(|n| found.iter().any(|f| f.0 < n.1 && n.0 < f.1));
+    found.extend(numbers);
     found.sort_unstable();
     found
 }
@@ -881,7 +958,21 @@ mod tests {
             ("비밀번호: 임시= 사과123", "사과"),
             ("토큰: Bearer 사과123", "사과"),
             ("비밀번호: Bearer 확인4111 1111 1111 1112", "1112"),
+            ("bearer 1234 4111 1111 1111 1112", "1112"),
+            ("비밀번호: secret key 사과", "사과"),
+            ("secret_key (production account): banana", "banana"),
+            ("--password qkey --user bob", "qkey"),
+            ("--password key --user bob", "key"),
+            ("cmd --password is --user bob", "is"),
+            ("secret_key(abcdefghijklmnopqrstuv)\n: banana", "banana"),
+            ("https://u:Blue1234-token=abcdefghij@h", "Blue1234"),
+            ("https://localhost/v1/contacts/010 1234 5678", "5678"),
+            ("010-9876-5432API_KEY=https://u:Blue1234-token=은 ", "9876"),
             ("비밀번호: \"my: 사과 값\"", "값"),
+            ("비밀번호： 새 값=사과123", "사과"),
+            ("비밀번호: 새 값=사과123", "사과"),
+            ("비밀번호: \"가 나 다", "나"),
+            ("https://localhost/users/12345678?code=abc", "abc"),
             ("비밀번호 문의 010 1234 5678", "5678"),
             ("비밀번호 문의 010 1234 5678", "1234"),
             ("메일 someone.x@example.co.kr 로", "someone"),
@@ -930,13 +1021,25 @@ mod tests {
         }
         // A very long line: soon done, and nothing of a key where it is cut.
         let t = std::time::Instant::now();
-        for word in ["token ", "비밀번호: 가 ", "api key is "] {
+        for word in ["token ", "token: ", "비밀번호: 가 "] {
             assert!(!scrub(&format!("{}zq.xv", word.repeat(5_000))).contains("zq"));
         }
         assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
         eprintln!("long lines: {:?}", t.elapsed());
-        assert_eq!(scrub(&format!("{}1234", "a".repeat(4000))), "");
-        for n in 3950..4010 {
+        assert_eq!(scrub(&format!("{}1234", "a".repeat(2000))), "");
+        assert!(!scrub(&format!("비밀번호: \"가 나 {}\"", "다".repeat(4000))).contains('나'));
+        for n in 1960..2000 {
+            let s = scrub(&format!("가{}abcdefghijklmnopqrstuvwxyz1234 다", " ".repeat(n)));
+            assert!(!s.contains("abc"), "{n}: {}", s.trim());
+            for number in ["010 1234 5678", "010 １２３４ 5678 다", "010 1234 5678: 다", "확인010 1234 5678--key 다"] {
+                let s = scrub(&format!("가{}{number}", " ".repeat(n)));
+                assert!(!s.contains("1234") && !s.contains("010"), "{n} {number}: {}", s.trim());
+            }
+        }
+        assert_eq!(scrub("https://localhost/users/12345678?code=abc"), "https://localhost");
+        assert_eq!(scrub("http://localhost:3000/a?b=c 와 https://site.com 확인"), "http://localhost:3000 와 https://site.com 확인");
+        assert_eq!(scrub("https://u:Blue1234-token=x"), "https://u");
+        for n in 1950..2010 {
             let s = scrub(&format!("{}sk-ant-api03-abcdefghijkl", "가 ".repeat(n / 2) + if n % 2 == 0 { "" } else { "나" }));
             assert!(!s.contains("sk"), "{n}: {}", &s[s.len() - 30..]);
         }
