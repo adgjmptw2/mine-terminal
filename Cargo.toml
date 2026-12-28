@@ -36,7 +36,11 @@ toml_edit = "0.25"
 [dependencies.windows-sys]
 version = "0.61"
 features = [
+    # NtQueryInformationProcess: who started a process, asked of the process itself (procmon.rs).
+    "Wdk_System_Threading",
     "Win32_Foundation",
+    # Which program listens on which port (procs.rs).
+    "Win32_NetworkManagement_IpHelper",
     # A window as a picture (mine-native's screenshot smokes: GDI and PrintWindow, which lives under Xps).
     "Win32_Graphics_Gdi",
     "Win32_Storage_Xps",

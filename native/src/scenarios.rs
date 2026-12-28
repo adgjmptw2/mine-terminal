@@ -4,6 +4,8 @@
 //!   echo, ime, latency, flood, exit   one pane (step 1)
 //!   tabs      splits, focus and resize keys, exit closes a pane, tab keys, home, every shell ending behind home
 //!   procmon   the CPU/memory chip: idle under 1 %, busy shows, a second tab gets its own
+//!   programs  the chip's list: the shell held, an open port, many of one name as one row, one that broke away from the
+//!             pane's job, ending them after a question; the notice about what a closed pane left; the window's question
 //!   branch    the branch chip follows .git/HEAD and goes away with .git (start_dir = a test folder)
 //!   churn     10 × open a tab, wait for the prompt, close it: handles, GDI, USER, shells and PTY threads come back
 //!   stream    4 panes printing nonstop: paint time per frame, frame gaps, echo in a 5th pane, one resize per
@@ -99,6 +101,7 @@ pub fn start(ws: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
                 "exit" => exit(cx, &e).await,
                 "tabs" => tabs(cx, &ws, id).await,
                 "procmon" => procmon(cx, &ws, id).await,
+                "programs" => programs(cx, &ws, id).await,
                 "branch" => branch(cx, &ws, id).await,
                 "churn" => churn(cx, &ws, &e).await,
                 "stream" => stream(cx, &ws, id).await,
@@ -451,6 +454,180 @@ async fn procmon(cx: &mut Cx, ws: &WeakEntity<Workspace>, first: PaneId) {
     smoke::check(busy, "a busy loop did not show");
     smoke::check(got2, "the second tab got no CPU figure");
     smoke::check(mem_ok, format!("memory text: {idle:?}"));
+}
+
+/// The window as a picture in NOOK_SMOKE_SHOTS, to look at after a run.
+async fn snap(cx: &mut Cx, ws: &WeakEntity<Workspace>, name: &str) {
+    let Some(dir) = nook::paths::env("NOOK_SMOKE_SHOTS").map(std::path::PathBuf::from) else { return };
+    let Some(hwnd) = act(cx, ws, |_, win, _| crate::hwnd_of(win).map(|h| h as isize)).flatten() else { return };
+    wait(cx, 400).await;
+    let Some((w, h, mut px)) = cx.background_executor().spawn(async move { nook::instance::capture(hwnd) }).await else { return };
+    for p in px.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    if let Some(img) = image::RgbaImage::from_raw(w, h, px) {
+        let _ = img.save(dir.join(format!("{name}.png")));
+    }
+}
+
+/// What the PowerShell in a pane types once: `run <command line> <outside>` starts a program with a hidden console of
+/// its own, out of the pane's job when `outside` (as agy starts itself), and says its pid.
+const RUN: &str = "Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"kernel32.dll\",CharSet=CharSet.Unicode)] public static extern bool CreateProcessW(IntPtr a,System.Text.StringBuilder c,IntPtr p,IntPtr t,bool i,uint f,IntPtr e,IntPtr d,byte[] s,byte[] r); [DllImport(\"kernel32.dll\")] public static extern bool CloseHandle(IntPtr h);'; function run($c,[bool]$o){ $s=New-Object byte[] 104; $s[0]=104; $r=New-Object byte[] 24; $f=0x08000000; if($o){$f=0x09000000}; if([W.K]::CreateProcessW(0,[Text.StringBuilder]$c,0,0,$false,$f,0,0,$s,$r)){ [void][W.K]::CloseHandle([IntPtr][BitConverter]::ToInt64($r,0)); [void][W.K]::CloseHandle([IntPtr][BitConverter]::ToInt64($r,8)); [BitConverter]::ToInt32($r,16) } }\r";
+
+/// Starts a ping that lives on after its pane from the shell of `e` (`RUN` typed there before): its pid and start.
+async fn stray(cx: &mut Cx, e: &Engine, word: &str) -> Option<(u32, u64)> {
+    e.write(format!("'{word} '+(run 'ping -n 90 127.0.0.1' $true)\r").as_bytes());
+    let pid = |e: &Engine| e.screen_text().iter().find_map(|r| r.strip_prefix(word).and_then(|p| p.trim().parse::<u32>().ok()));
+    until(cx, 20000, || pid(e).is_some()).await;
+    pid(e).and_then(|p| Some((p, nook::procmon::started_at(p)?)))
+}
+
+async fn programs(cx: &mut Cx, ws: &WeakEntity<Workspace>, first: PaneId) {
+    type Rows = Vec<(String, usize, Vec<u16>, bool)>;
+    let rows = |cx: &Cx| -> Rows { read(cx, ws, |w| w.programs_state()).flatten().unwrap_or_default() };
+    let modal = |cx: &Cx| read(cx, ws, |w| w.overlay_state().1).flatten();
+    let shut = |cx: &Cx| read(cx, ws, |w| w.programs_state().is_none()).unwrap_or(false);
+    let e = read(cx, ws, |w| w.engine(first)).flatten().unwrap();
+    prompt(cx, &e).await;
+    smoke::check(until(cx, 12000, || stat_of(cx, ws, first).is_some()).await, "no CPU and memory chip");
+    wait(cx, 200).await;
+
+    // The chip opens it: the shell alone, held. Esc closes it, and the chip does again.
+    let Some(chip) = read(cx, ws, |w| w.stat_box(first)).flatten() else { return smoke::check(false, "the chip was not drawn") };
+    click(cx, chip.center(), MouseButton::Left, 1, false);
+    smoke::check(until(cx, 3000, || !rows(cx).is_empty()).await, "the chip opened no list");
+    let got = rows(cx);
+    smoke::check(got.len() == 1 && got[0].3, format!("an idle shell's list {got:?}"));
+    wait(cx, 100).await;
+    key(cx, "escape", false);
+    smoke::check(shut(cx), "Esc did not close the list");
+    click(cx, chip.center(), MouseButton::Left, 1, false);
+    until(cx, 3000, || !rows(cx).is_empty()).await;
+    wait(cx, 100).await;
+    click(cx, chip.center(), MouseButton::Left, 1, false);
+    smoke::check(shut(cx), "the chip did not close its list");
+
+    // An open port, five of one name in the job and one outside it.
+    e.write(RUN.as_bytes());
+    e.write(b"$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0);$l.Start();1..5|%{run 'ping -n 90 127.0.0.1' $false}|Out-Null;run 'ping -n 90 127.0.0.1' $true;run 'waitfor MineSmokeNever /t 90' $false;'port '+$l.LocalEndpoint.Port\r");
+    let port = |e: &Engine| e.screen_text().iter().find_map(|r| r.strip_prefix("port ").and_then(|p| p.trim().parse::<u16>().ok()));
+    smoke::check(until(cx, 20000, || port(&e).is_some()).await, "the test programs did not start");
+    let port = port(&e).unwrap_or_default();
+    act(cx, ws, |w, win, cx| w.run_command("programs", win, cx));
+    until(cx, 3000, || !rows(cx).is_empty()).await;
+    let got = rows(cx);
+    smoke::set("rows", format!("{got:?}"));
+    smoke::check(got.first().is_some_and(|r| r.3 && r.2 == [port]), format!("the shell's open port {port}: {got:?}"));
+    let find = |rows: &Rows, name: &str| rows.iter().find(|r| r.0.eq_ignore_ascii_case(name)).map(|r| r.1);
+    smoke::check(find(&got, "ping.exe") == Some(6), format!("six pings are not one row: {got:?}"));
+    snap(cx, ws, "programs-list").await;
+
+    // Ending asks first; no keeps it, yes ends that one and the list says so.
+    act(cx, ws, |w, win, cx| w.end_named("waitfor.exe", win, cx));
+    smoke::check(modal(cx).is_some_and(|t| t.contains("waitfor.exe")), format!("ending asked {:?}", modal(cx)));
+    snap(cx, ws, "programs-ask").await;
+    key(cx, "escape", false);
+    wait(cx, 300).await;
+    smoke::check(modal(cx).is_none() && find(&rows(cx), "waitfor.exe") == Some(1), "no ended it, or closed the list");
+    act(cx, ws, |w, win, cx| w.end_named("waitfor.exe", win, cx));
+    key(cx, "enter", false);
+    smoke::check(until(cx, 5000, || !rows(cx).is_empty() && find(&rows(cx), "waitfor.exe").is_none()).await, format!("still there: {:?}", rows(cx)));
+    smoke::check(find(&rows(cx), "ping.exe") == Some(6), "more than the one picked ended");
+    act(cx, ws, |w, win, cx| w.end_named("ping.exe", win, cx));
+    smoke::check(modal(cx).is_some_and(|t| t.contains("6개")), format!("ending a pile asked {:?}", modal(cx)));
+    key(cx, "enter", false);
+    smoke::check(until(cx, 5000, || rows(cx).len() == 1).await, format!("the pile is still there: {:?}", rows(cx)));
+    // The shell cannot be ended from it.
+    act(cx, ws, |w, win, cx| w.end_named(&got[0].0, win, cx));
+    smoke::check(modal(cx).is_none(), "the shell was offered to be ended");
+    act(cx, ws, |w, win, cx| w.run_command("programs", win, cx));
+
+    // A pane closed over a program that lives on: it closes at once, then a notice; its button ends it. (Nothing here
+    // looks at its programs before it closes.)
+    let runs = |p: Option<(u32, u64)>| p.is_some_and(|(pid, at)| nook::procmon::started_at(pid) == Some(at));
+    let Some(second) = act(cx, ws, |w, win, cx| w.new_tab(win, cx)).flatten() else { return smoke::check(false, "no second tab") };
+    let e2 = read(cx, ws, |w| w.engine(second)).flatten().unwrap();
+    prompt(cx, &e2).await;
+    e2.write(RUN.as_bytes());
+    let left = stray(cx, &e2, "left").await;
+    act(cx, ws, |w, win, cx| w.close_pane(second, win, cx));
+    smoke::check(runs(left), format!("the test program did not start: {left:?}"));
+    smoke::check(read(cx, ws, |w| w.engine(second).is_none()).unwrap_or(false) && modal(cx).is_none(), "the pane did not close at once");
+
+    // The window's question names it already, with a third button; Tab goes round the three.
+    let t = Instant::now();
+    let closes = act(cx, ws, |w, win, cx| w.should_close(win, cx)).unwrap_or(true);
+    smoke::set("close_question_ms", t.elapsed().as_millis() as u64);
+    use crate::workspace::Choice;
+    let (also, at) = read(cx, ws, |w| w.modal_choice()).unwrap();
+    smoke::check(!closes && also.is_some() && at == Choice::Yes, format!("the window's question: closes {closes}, {also:?}, {at:?}"));
+    snap(cx, ws, "programs-window").await;
+    let mut round = Vec::new();
+    for (k, shift) in [("tab", false), ("tab", false), ("tab", false), ("left", false), ("tab", true), ("right", false)] {
+        key(cx, k, shift);
+        round.push(read(cx, ws, |w| w.modal_choice().1).unwrap());
+    }
+    smoke::check(round == [Choice::No, Choice::Also, Choice::Yes, Choice::Also, Choice::No, Choice::Also], format!("the buttons went {round:?}"));
+    key(cx, "escape", false);
+    smoke::check(modal(cx).is_none() && runs(left), "Esc on the window's question");
+
+    let notes = |cx: &Cx| read(cx, ws, |w| w.overlay_state().2).unwrap_or_default();
+    smoke::check(until(cx, 9000, || !notes(cx).is_empty()).await, "no notice about what the closed pane left");
+    smoke::set("notice", format!("{:?}", notes(cx)));
+    smoke::check(notes(cx).len() == 1 && notes(cx)[0].eq_ignore_ascii_case("ping.exe"), format!("the notice says {:?}", notes(cx)));
+    snap(cx, ws, "programs-left").await;
+    // While the notice is up the window still asks about it.
+    act(cx, ws, |w, win, cx| w.should_close(win, cx));
+    smoke::check(read(cx, ws, |w| w.modal_choice().0.is_some()).unwrap_or(false), "the window's question forgot the notice");
+    key(cx, "escape", false);
+    smoke::check(act(cx, ws, |w, _, cx| w.end_left_behind(cx)).unwrap_or(false), "the notice has no button");
+    smoke::check(until(cx, 5000, || !runs(left)).await, "the notice's button ended nothing");
+    // A pane that leaves nothing says nothing.
+    let Some(third) = act(cx, ws, |w, win, cx| w.new_tab(win, cx)).flatten() else { return smoke::check(false, "no third tab") };
+    prompt(cx, &read(cx, ws, |w| w.engine(third)).flatten().unwrap()).await;
+    act(cx, ws, |w, win, cx| w.close_pane(third, win, cx));
+    wait(cx, 5000).await;
+    smoke::check(notes(cx).is_empty(), format!("a notice about nothing: {:?}", notes(cx)));
+
+    // A question about a pane's program goes with the pane.
+    let Some(fourth) = act(cx, ws, |w, win, cx| w.new_tab(win, cx)).flatten() else { return smoke::check(false, "no fourth tab") };
+    let e4 = read(cx, ws, |w| w.engine(fourth)).flatten().unwrap();
+    prompt(cx, &e4).await;
+    e4.write(RUN.as_bytes());
+    let asked = stray(cx, &e4, "asked").await;
+    act(cx, ws, |w, win, cx| w.run_command("programs", win, cx));
+    until(cx, 3000, || rows(cx).len() == 2).await;
+    act(cx, ws, |w, win, cx| w.end_named("ping.exe", win, cx));
+    smoke::check(modal(cx).is_some(), "no question about the fourth tab's program");
+    e4.write(b"exit 0\r");
+    smoke::check(until(cx, 5000, || read(cx, ws, |w| w.engine(fourth).is_none()).unwrap_or(false)).await, "the fourth tab's shell did not end");
+    smoke::check(until(cx, 1000, || modal(cx).is_none()).await && runs(asked), "the question outlived its pane");
+    smoke::check(pane_focused(cx, ws, first), "the keyboard is not in the pane left");
+    until(cx, 9000, || !notes(cx).is_empty()).await;
+    act(cx, ws, |w, _, cx| w.end_left_behind(cx));
+    smoke::check(until(cx, 5000, || !runs(asked)).await, "the fourth tab's program runs on");
+
+    // Last: one pane, a program that lives on. The window asks though it has one pane; the third button ends the
+    // program, then the window goes, and this run with it (its result is written first).
+    let last = stray(cx, &e, "last").await;
+    let closes = act(cx, ws, |w, win, cx| w.should_close(win, cx)).unwrap_or(true);
+    smoke::check(!closes && runs(last), format!("one pane with a program left: closes {closes}"));
+    // Watched from a thread of its own: once the window is gone nothing of this runs any more.
+    std::thread::spawn(move || {
+        let t = Instant::now();
+        while runs(last) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        smoke::check(!runs(last), "the third button left the program running");
+        smoke::done_now();
+    });
+    act(cx, ws, |w, win, cx| w.choose(Choice::Also, win, cx));
+    // Asked again meanwhile, it does not ask twice.
+    let twice = act(cx, ws, |w, win, cx| w.should_close(win, cx));
+    smoke::check(twice == Some(false) && modal(cx).is_none(), "asked twice while closing");
+    wait(cx, 10000).await;
 }
 
 /// mine's branch smoke. The repository is made here, fresh, under NOOK_SMOKE_BRANCH_ROOT (a folder outside any
@@ -1819,8 +1996,7 @@ async fn chips_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
 
 /// The company build (crate::COMPANY) leaves out what it should, and the rest works: Codex's numbers still come
 /// from the (fake) app server, but no reset count shows on the chip or the status bar and no account menu has a reset
-/// row; the pipeline panel does not open and no key, command or settings page leads to it; the random picture
-/// fetches nothing; OpenCode's chip says nothing about a key. Same fakes as the resets smoke.
+/// row; the pipeline panel does not open and no key, command or settings page leads to it; OpenCode's chip says nothing about a key. Same fakes as the resets smoke.
 #[cfg(feature = "company")]
 async fn company(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     use nook::accounts::Vendor;
@@ -1847,9 +2023,6 @@ async fn company(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     let listed = crate::commands::command_list().iter().any(|c| c.id == "toggle-pipeline");
     smoke::check(crate::keymap::action_of("toggle-pipeline").is_none() && !listed, format!("pipeline action: listed {listed}"));
     smoke::check(crate::workspace::settings_section_id("orchestration").is_none(), "the 오케스트레이션 page is there");
-    act(cx, ws, |w, win, cx| w.random_wallpaper(win, cx));
-    let wp = read(cx, ws, |w| w.wallpaper_state()).unwrap();
-    smoke::check(!wp.4 && !wp.1, format!("random picture: {wp:?}"));
     let oc = read(cx, ws, |w| w.chip_detail("OpenCode:opencode")).flatten();
     smoke::check(oc.as_ref().is_some_and(|(_, _, card)| !card.contains("API")), format!("OpenCode chip {oc:?}"));
     // settings.toml as this build writes it new: at start (this run's own data folder), and again when a save finds
@@ -2634,10 +2807,10 @@ async fn pane_look(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     smoke::check(whole && wide < 300., format!("a waiting pane {wide:.0} px wide shows {pill} px of its pill"));
 }
 
-/// The background picture (wallpaper.rs): picked, its colour taken, the desktop's (the colour follows), a random one,
+/// The background picture (wallpaper.rs): picked, its colour taken, the desktop's (the colour follows),
 /// a 4K one (load time, memory), ten pictures in a row (memory given back), blur / dim / fit without drawing any
 /// terminal again, a file that only looks like a picture (the one in use stays), clearing it. Pictures come from
-/// NOOK_SMOKE_*WALLPAPER (made here); no picker, desktop or network.
+/// NOOK_SMOKE_*WALLPAPER (made here); no picker or desktop.
 async fn wallpaper(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     use crate::terminal_view::PAINTS;
     use std::path::PathBuf;
@@ -2647,12 +2820,11 @@ async fn wallpaper(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     }
     prompt(cx, e).await;
     let env = |k: &str| nook::paths::env(k).map(PathBuf::from);
-    let (Some(pick), Some(desk), Some(random)) = (env("NOOK_SMOKE_WALLPAPER"), env("NOOK_SMOKE_DESKTOP_WALLPAPER"), env("NOOK_SMOKE_RANDOM_WALLPAPER")) else {
+    let (Some(pick), Some(desk)) = (env("NOOK_SMOKE_WALLPAPER"), env("NOOK_SMOKE_DESKTOP_WALLPAPER")) else {
         return smoke::check(false, "NOOK_SMOKE_*WALLPAPER not set");
     };
     test_picture(&pick, 320, 200, [230, 120, 40], [40, 80, 220]);
     test_picture(&desk, 300, 200, [40, 90, 220], [230, 200, 40]);
-    test_picture(&random, 400, 225, [40, 170, 80], [200, 40, 120]);
     let data = nook::paths::data_dir();
     save_settings(cx, "[terminal]\ncursor_blink = false\n").await;
     let state = |cx: &Cx| read(cx, ws, |w| w.wallpaper_state()).unwrap();
@@ -2679,24 +2851,15 @@ async fn wallpaper(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     let (h, seed2) = hue(cx);
     smoke::set("desktop_colour", seed2.clone());
     smoke::check((200.0..290.0).contains(&h), format!("desktop picture's colour {seed2} (hue {h:.0})"));
-    // A random one (from the test file): its page kept as the source. The company build fetches none.
-    act(cx, ws, |w, win, cx| w.random_wallpaper(win, cx));
-    #[cfg(feature = "company")]
-    {
-        wait(cx, 500).await;
-        smoke::check(state(cx).2 == (300., 200.) && !state(cx).4 && state(cx).5.is_empty(), format!("company build: random did something {:?}", state(cx)));
-    }
-    #[cfg(not(feature = "company"))]
-    smoke::check(shows(cx, (400., 225.)).await && !state(cx).4 && state(cx).5.starts_with("https://konachan.net/"), format!("random picture {:?}", state(cx)));
-    let left = std::fs::read_dir(&data).map(|d| d.filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with("wallpaper.dl") || e.file_name().to_string_lossy().ends_with(".tmp"))).unwrap_or(false);
-    smoke::check(!left, "a download or staged file was left behind");
+    let left = std::fs::read_dir(&data).map(|d| d.filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))).unwrap_or(false);
+    smoke::check(!left, "a staged file was left behind");
     // A 4K picture: how long it takes off the UI thread, what it costs.
     let big = data.join("big-test.png");
     test_picture(&big, 3840, 2160, [90, 60, 160], [20, 20, 30]);
     let me = std::process::id();
     wait(cx, 500).await;
     let before = nook::procmon::private_ws(me).unwrap_or(0);
-    act(cx, ws, |w, win, cx| w.use_wallpaper(&big, "", win, cx));
+    act(cx, ws, |w, win, cx| w.use_wallpaper(&big, win, cx));
     smoke::check(shows(cx, (3840., 2160.)).await, format!("4K picture {:?}", state(cx)));
     wait(cx, 800).await;
     let after = nook::procmon::private_ws(me).unwrap_or(0);
@@ -2717,7 +2880,7 @@ async fn wallpaper(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     for i in 0..10 {
         let (f, size) = if i % 2 == 0 { (&fa, (1920., 1080.)) } else { (&fb, (1920., 1081.)) };
         let n = read(cx, ws, |w| w.wallpapers_installed()).unwrap_or(0);
-        act(cx, ws, |w, win, cx| w.use_wallpaper(f, "", win, cx));
+        act(cx, ws, |w, win, cx| w.use_wallpaper(f, win, cx));
         if until(cx, 5000, || read(cx, ws, |w| w.wallpapers_installed()).unwrap_or(0) == n + 1 && state(cx).1 && state(cx).2 == size).await {
             swapped += 1;
         }
@@ -2756,7 +2919,7 @@ async fn wallpaper(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     let head: Vec<u8> = std::fs::read(&pick).unwrap_or_default().into_iter().take(33).collect();
     let _ = std::fs::write(&bad, &head);
     let before = std::fs::metadata(data.join("wallpaper.png")).map(|m| m.len()).unwrap_or(0);
-    act(cx, ws, |w, win, cx| w.use_wallpaper(&bad, "", win, cx));
+    act(cx, ws, |w, win, cx| w.use_wallpaper(&bad, win, cx));
     until(cx, 5000, || !read(cx, ws, |w| w.overlay_state().2).unwrap_or_default().is_empty()).await;
     let n = read(cx, ws, |w| w.overlay_state().2).unwrap_or_default();
     let after = std::fs::metadata(data.join("wallpaper.png")).map(|m| m.len()).unwrap_or(0);

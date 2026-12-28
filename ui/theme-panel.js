@@ -44,9 +44,6 @@ function save(now) {
   else saveTimer = setTimeout(go, 250);
 }
 
-/** The page the current picture came from (the random button), or "". */
-const source = () => (S.wallpaperSource && S.wallpaperSource.name === S.config.theme.wallpaper ? S.wallpaperSource.url : "");
-
 /** The theme keys changed since the last save (a slider or the colour picker while it moves). */
 const pendingKeys = new Set();
 
@@ -66,8 +63,6 @@ function flush() {
 
 /** Settings were reloaded (a save done or refused, or the file edited): show what is in force. */
 export function themePanelChanged() {
-  // A source link belongs to the picture it came with: another name (also one set in settings.toml) drops it.
-  if (S.wallpaperSource && S.wallpaperSource.name !== S.config.theme.wallpaper) S.wallpaperSource = null;
   if (panel) render();
 }
 
@@ -86,18 +81,11 @@ function set(change, now = true) {
 
 on("wallpaper", (m) => {
   S.wallpaperV = m.v;
-  // The link belongs to that picture: another one (also one named in settings.toml by hand) has none.
-  S.wallpaperSource = m.source ? { name: m.name, url: m.source } : null;
   S.config.theme = cleanTheme({ ...S.config.theme, wallpaper: m.name });
   applyLook();
   redraw();
   // The theme follows the picture: take the new one's colour.
   if (m.name && S.config.theme.color === "wallpaper") extractFromWallpaper();
-});
-
-on("wallpaper-fetch", (m) => {
-  S.wallpaperFetching = !!m.busy;
-  redraw();
 });
 
 on("notice", (m) => notice(null, m.text, m.kind || "err"));
@@ -149,11 +137,7 @@ export function themeControlsHtml() {
     (t.material === "glass" ? `<div class="tp-row"><span>유리 판</span>${slider("chrome_opacity", 0.25, 1)}</div>` : "") +
     `<div class="tp-row"><span>터미널 바탕</span>${slider("terminal_opacity", 0, 1)}</div>` +
     `<div class="tp-row"><span>배경 그림</span><div class="tp-buttons"><button data-act="pick">고르기</button>` +
-    `<button data-act="random" title="konachan.net에서 그림 하나를 받아 씀"${S.wallpaperFetching ? " disabled" : ""}>${S.wallpaperFetching ? "받는 중…" : "랜덤"}</button>` +
     `<button data-act="desktop">바탕화면</button><button data-act="clear"${t.wallpaper ? "" : " disabled"}>지우기</button></div></div>` +
-    (source()
-      ? `<div class="tp-row"><span></span><button class="link tp-source" data-act="source" title="${esc(source())}">출처: ${esc(source().replace(/^https:\/\//, ""))}</button></div>`
-      : "") +
     (t.wallpaper
       ? `<div class="tp-row"><span>어둡게</span>${slider("wallpaper_dim", 0, 100, 5, "%")}</div>` +
         `<div class="tp-row"><span>블러</span>${slider("wallpaper_blur", 0, 20, 1, "px")}</div>` +
@@ -189,16 +173,10 @@ export function themeClick(ev) {
     const i = f.variants.indexOf(cur);
     set({ color: i < 0 ? f.variants[0] : f.variants[(i + 1) % f.variants.length] });
   } else if (b.dataset.act === "extract") extractFromWallpaper();
-  else if (["pick", "clear", "desktop", "random"].includes(b.dataset.act)) {
+  else if (["pick", "clear", "desktop"].includes(b.dataset.act)) {
     // A slider save still waiting must reach Rust first, or it would put the old picture back afterwards.
     flush();
-    send({ t: { pick: "pick-wallpaper", clear: "clear-wallpaper", desktop: "desktop-wallpaper", random: "random-wallpaper" }[b.dataset.act] });
-    if (b.dataset.act === "random") {
-      S.wallpaperFetching = true;
-      redraw();
-    }
-  } else if (b.dataset.act === "source") {
-    if (source()) send({ t: "open", url: source() });
+    send({ t: { pick: "pick-wallpaper", clear: "clear-wallpaper", desktop: "desktop-wallpaper" }[b.dataset.act] });
   } else if (b.dataset.act === "glass-look") {
     // Glass over a picture with see-through terminals; without a picture of its own, the desktop's.
     set({ mode: "dark", term_tone: "match", material: "glass", chrome_opacity: 0.55, terminal_opacity: 0.75 });
@@ -208,8 +186,7 @@ export function themeClick(ev) {
     }
   } else if (b.dataset.act === "reset") {
     flush();
-    // Clearing also drops a random picture still on its way.
-    if (S.config.theme.wallpaper || S.wallpaperFetching) send({ t: "clear-wallpaper" });
+    if (S.config.theme.wallpaper) send({ t: "clear-wallpaper" });
     set({ ...DEFAULT_THEME, wallpaper: "" });
   }
   return true;

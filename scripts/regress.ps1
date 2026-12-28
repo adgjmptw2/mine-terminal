@@ -45,7 +45,7 @@ $pipeEvents = Join-Path $base 'pipeline-events.jsonl'
 $wall = Join-Path $root 'data\ui-pass\wall.png'
 $runs = @(
   @{ n = 'drift' }, @{ n = 'tabs' }, @{ n = 'ui' }, @{ n = 'palette' }, @{ n = 'look' },
-  @{ n = 'themes'; env = @{ NOOK_SMOKE_WALLPAPER = $wall; NOOK_SMOKE_DESKTOP_WALLPAPER = $wall; NOOK_SMOKE_RANDOM_WALLPAPER = (Join-Path $root 'data\ref\meme\3567.jpg') } },
+  @{ n = 'themes'; env = @{ NOOK_SMOKE_WALLPAPER = $wall; NOOK_SMOKE_DESKTOP_WALLPAPER = $wall } },
   @{ n = 'procmon' }, @{ n = 'links' }, @{ n = 'ime' },
   @{ n = 'agent-fail'; env = @{ NOOK_AGENT_CMD_CODEX = (Join-Path $root 'no-such-agent.exe') } },
   # a/b pairs share a data folder: a saves, b starts from it (b's folder is not cleared).

@@ -149,7 +149,7 @@ impl Workspace {
         let Some(name) = self.space(id).map(|s| s.name.clone()) else { return };
         let input = cx.new(|cx| TextInput::new(&name, "", window, cx));
         let sub = cx.subscribe_in(&input, window, |ws, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Submit { .. } => ws.answer(ws.modal_ok, window, cx),
+            InputEvent::Submit { .. } => ws.choose(ws.modal_at, window, cx),
             InputEvent::Cancel => ws.answer(false, window, cx),
             _ => {}
         });
@@ -186,7 +186,7 @@ impl Workspace {
         let tabs = self.tabs.iter().filter(|t| t.ws == id).count();
         if tabs > 0 {
             let text = format!("{}의 탭 {tabs}개를 닫고 목록에서 뺄까요?", s.name);
-            let m = overlays::Modal::Confirm { text, detail: Some(s.path.clone()), ok: "닫기", then: overlays::Then::CloseWs(id.to_string()) };
+            let m = overlays::Modal::Confirm { text, detail: Some(s.path.clone()), ok: "닫기", also: None, then: overlays::Then::CloseWs(id.to_string()) };
             return self.open_modal(m, window, cx);
         }
         self.close_ws(id, window, cx);

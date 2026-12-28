@@ -3,12 +3,14 @@
 //! Each pane's shell starts inside its own job object, so whatever it starts lands in the job too (a program may
 //! still ask to break away). The job keeps the total CPU time of all its processes, including ones that already
 //! ended (a build's compiler runs), and lists the ones still running; memory is the sum of their private working
-//! sets (Task Manager's "Memory" column). A sample is a few small calls per pane, no system-wide process list.
+//! sets (Task Manager's "Memory" column). What broke away (agy does, with 200 MB) is found by who started it, from a
+//! list of the PC's processes read again only when one started or ended, and counted too; the job remembers it after
+//! its starter ended.
 //!
 //! The sampler thread runs only while the window is focused and not minimized and some pane is visible; otherwise
 //! it sleeps on a condition variable (no wakeups at all, e.g. while a game has the screen).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,41 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 
 /// A job object a pane's shell runs in. Closing it (when the pane and the sampler let go) leaves the processes
 /// running, as before.
-pub struct Job(HANDLE);
+pub struct Job {
+    handle: HANDLE,
+    strays: Mutex<Strays>,
+}
+
+/// The programs a pane started that broke away from its job, by pid and start.
+#[derive(Default)]
+struct Strays {
+    /// Their CPU time when last read.
+    seen: HashMap<(u32, u64), i64>,
+    /// The CPU time they used since they were first seen, those that ended too.
+    used: i64,
+}
+
+/// A program of a pane: with its start, `pid` names one process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub pid: u32,
+    pub started: u64,
+    /// The pid of what started it (which may have ended).
+    pub parent: u32,
+    /// Outside the pane's job.
+    pub stray: bool,
+}
+
+struct Looked {
+    member: Member,
+    cpu: i64,
+    in_job: bool,
+}
+
+/// Every running process's parent and exe file name (`process_table`).
+pub type Table = HashMap<u32, (u32, String)>;
+/// A pane's programs looked at, at most.
+const MOST: usize = 512;
 
 // The handle is only used with thread-safe kernel calls.
 unsafe impl Send for Job {}
@@ -24,7 +60,7 @@ unsafe impl Sync for Job {}
 
 impl Drop for Job {
     fn drop(&mut self) {
-        unsafe { CloseHandle(self.0) };
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -43,12 +79,12 @@ impl Job {
             if h.is_null() {
                 return None;
             }
-            let job = Job(h);
+            let job = Job { handle: h, strays: Mutex::default() };
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             info.BasicLimitInformation.LimitFlags =
                 JOB_OBJECT_LIMIT_BREAKAWAY_OK | if kill_on_close { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } else { 0 };
             let ok = SetInformationJobObject(
-                job.0,
+                job.handle,
                 JobObjectExtendedLimitInformation,
                 (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -58,7 +94,7 @@ impl Job {
     }
 
     pub fn raw(&self) -> HANDLE {
-        self.0
+        self.handle
     }
 
     /// Starts `cmd` in the job: held still until it is in, so nothing it starts is left out. `flags`: its creation
@@ -74,7 +110,7 @@ impl Job {
         let mut child = cmd.creation_flags(flags | CREATE_SUSPENDED).spawn()?;
         let mut going = false;
         unsafe {
-            if AssignProcessToJobObject(self.0, child.as_raw_handle() as _) != 0 {
+            if AssignProcessToJobObject(self.handle, child.as_raw_handle() as _) != 0 {
                 let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
                 if snap != INVALID_HANDLE_VALUE {
                     let mut t: THREADENTRY32 = std::mem::zeroed();
@@ -106,7 +142,7 @@ impl Job {
     /// Ends every process still in the job.
     pub fn terminate(&self) {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        unsafe { TerminateJobObject(self.0, 1) };
+        unsafe { TerminateJobObject(self.handle, 1) };
     }
 
     /// User + kernel time of every process that ever ran in the job, 100 ns units.
@@ -117,7 +153,7 @@ impl Job {
         unsafe {
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
             let ok = QueryInformationJobObject(
-                self.0,
+                self.handle,
                 JobObjectBasicAccountingInformation,
                 (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
                 std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
@@ -130,12 +166,12 @@ impl Job {
     /// The job's running processes (at most 512).
     pub fn pids(&self) -> Vec<u32> {
         use windows_sys::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject};
-        const MAX: usize = 512;
+        const MAX: usize = MOST;
         // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then the ids as usize.
         let mut buf = vec![0usize; 1 + MAX];
         let ok = unsafe {
             QueryInformationJobObject(
-                self.0,
+                self.handle,
                 JobObjectBasicProcessIdList,
                 buf.as_mut_ptr().cast(),
                 (buf.len() * std::mem::size_of::<usize>()) as u32,
@@ -150,11 +186,85 @@ impl Job {
         buf[1..=listed.min(MAX)].iter().map(|&p| p as u32).collect()
     }
 
+    /// The pane's running programs: those in the job, then what they started that broke away from it, and what broke
+    /// away earlier and still runs though its starter ended. `table`: `process_table()` just now; None: nothing on the
+    /// PC started since the last one, so there is nothing new to find.
+    ///
+    /// The lists give pids only, and a pid may belong to another program by the time it is looked at: each is taken
+    /// only for what the process itself says (in this job; started by that one, which still runs).
+    pub fn members(&self, table: Option<&Table>) -> Vec<Member> {
+        let pids = self.pids();
+        let mut have: HashSet<u32> = pids.iter().copied().collect();
+        let mut all: Vec<Member> = pids.into_iter().filter_map(|pid| self.look_at(pid)).filter(|l| l.in_job).map(|l| l.member).collect();
+        let mut strays = self.strays.lock().unwrap();
+        strays.seen.retain(|&(pid, at), _| match self.look_at(pid).filter(|l| l.member.started == at) {
+            Some(l) => {
+                if have.insert(pid) {
+                    all.push(Member { stray: true, ..l.member });
+                }
+                true
+            }
+            None => false,
+        });
+        let Some(table) = table else { return all };
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (&pid, (parent, _)) in table {
+            if !have.contains(&pid) {
+                children.entry(*parent).or_default().push(pid);
+            }
+        }
+        let mut i = 0;
+        while i < all.len() && all.len() < MOST {
+            let parent = all[i];
+            i += 1;
+            for kid in children.remove(&parent.pid).unwrap_or_default() {
+                let Some(l) = self.look_at(kid) else { continue };
+                // Started by this very parent: it was there before, and is there still.
+                let of_it = l.member.parent == parent.pid && l.member.started >= parent.started && started_at(parent.pid) == Some(parent.started);
+                if of_it {
+                    if !l.in_job {
+                        strays.seen.insert((kid, l.member.started), l.cpu);
+                    }
+                    all.push(Member { stray: !l.in_job, ..l.member });
+                }
+            }
+        }
+        all
+    }
+
+    /// Process `pid` as it is now, all of it read through one handle.
+    fn look_at(&self, pid: u32) -> Option<Looked> {
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut inside = 0;
+            let in_job = IsProcessInJob(h, self.handle, &mut inside) != 0 && inside != 0;
+            let parent = parent_of(h);
+            let times = times_of(h);
+            CloseHandle(h);
+            let (started, cpu) = times?;
+            Some(Looked { member: Member { pid, started, parent: parent?, stray: false }, cpu, in_job })
+        }
+    }
+
     /// CPU time so far and memory now.
-    pub fn usage(&self) -> Option<(i64, u64)> {
+    pub fn usage(&self, table: Option<&Table>) -> Option<(i64, u64)> {
         let cpu = self.cpu_time()?;
-        let mem = self.pids().into_iter().filter_map(private_ws).sum();
-        Some((cpu, mem))
+        let mem = self.members(table).into_iter().filter_map(|m| private_ws(m.pid)).sum();
+        let mut strays = self.strays.lock().unwrap();
+        let mut more = 0;
+        for (&(pid, at), before) in strays.seen.iter_mut() {
+            if let Some((_, now)) = times(pid).filter(|t| t.0 == at) {
+                more += (now - *before).max(0);
+                *before = now;
+            }
+        }
+        strays.used += more;
+        Some((cpu + strays.used, mem))
     }
 }
 
@@ -185,8 +295,27 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
     }
 }
 
+/// The running processes' pids, in the system's order (some microseconds; `process_table` takes milliseconds).
+fn running() -> Vec<u32> {
+    use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
+    let mut buf = vec![0u32; 1024];
+    loop {
+        let mut bytes = 0u32;
+        let size = (buf.len() * 4) as u32;
+        if unsafe { K32EnumProcesses(buf.as_mut_ptr(), size, &mut bytes) } == 0 {
+            return Vec::new();
+        }
+        if bytes < size {
+            buf.truncate(bytes as usize / 4);
+            return buf;
+        }
+        // Full: there may be more.
+        buf = vec![0; buf.len() * 2];
+    }
+}
+
 /// Every running process's parent and exe file name, from one snapshot.
-pub fn process_table() -> HashMap<u32, (u32, String)> {
+pub fn process_table() -> Table {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -235,25 +364,50 @@ pub fn image_name(pid: u32) -> Option<String> {
 /// When process `pid` started (FILETIME: 100 ns since 1601) while it still runs; None once it ended or when it cannot
 /// be opened. With the pid it names one process (a pid alone may be reused).
 pub fn started_at(pid: u32) -> Option<u64> {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    const STILL_ACTIVE: u32 = 259;
+    times(pid).map(|t| t.0)
+}
+
+/// When process `pid` started, and the CPU time it used so far (100 ns units); as `started_at`.
+fn times(pid: u32) -> Option<(u64, i64)> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return None;
         }
-        let zero = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-        let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
-        let mut code = 0u32;
-        let ok = GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) != 0
-            && GetExitCodeProcess(h, &mut code) != 0
-            && code == STILL_ACTIVE;
+        let t = times_of(h);
         CloseHandle(h);
-        ok.then_some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+        t
     }
+}
+
+/// The pid of what started an open process.
+///
+/// # Safety
+/// `h` is a process handle with PROCESS_QUERY_LIMITED_INFORMATION.
+unsafe fn parent_of(h: HANDLE) -> Option<u32> {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    // PROCESS_BASIC_INFORMATION, each field a pointer wide on 64-bit: the last is the parent's pid.
+    let mut info = [0usize; 6];
+    let mut n = 0u32;
+    let ok = unsafe { NtQueryInformationProcess(h, ProcessBasicInformation, info.as_mut_ptr().cast(), size_of_val(&info) as u32, &mut n) };
+    (ok >= 0 && n as usize == size_of_val(&info)).then_some(info[5] as u32)
+}
+
+/// `times` of an open process.
+///
+/// # Safety
+/// `h` is a process handle with PROCESS_QUERY_LIMITED_INFORMATION.
+pub(crate) unsafe fn times_of(h: HANDLE) -> Option<(u64, i64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes};
+    const STILL_ACTIVE: u32 = 259;
+    let zero = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let whole = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+    let mut code = 0u32;
+    let ok = unsafe { GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) != 0 && GetExitCodeProcess(h, &mut code) != 0 };
+    (ok && code == STILL_ACTIVE).then(|| (whole(created), (whole(kernel) + whole(user)) as i64))
 }
 
 /// A process's private working set in bytes (Task Manager's "Memory"), if it can be read.
@@ -435,26 +589,39 @@ where
     let (m, cv) = shared;
     let mut sampler = Sampler::new(logical_cpus());
     let mut shown: HashMap<u32, Shown> = HashMap::new();
+    // The panes and the processes the last table was read for.
+    let mut looked: (u64, Vec<u32>) = (u64::MAX, Vec::new());
     loop {
         // Sleep (no timer at all) until there is something to watch.
-        let (readings, generation) = {
+        {
             let mut g = m.lock().unwrap();
             while !g.quit && !(g.active && !g.roots.is_empty()) {
                 g = cv.wait(g).unwrap();
             }
+        }
+        // Not under the lock (the window's thread takes it too).
+        let pids = running();
+        let watched = m.lock().unwrap().generation;
+        let table = (pids.is_empty() || looked.0 != watched || looked.1 != pids).then(process_table);
+        let (roots, generation) = {
+            let mut g = m.lock().unwrap();
             if g.quit {
                 return;
+            }
+            if !g.active || g.roots.is_empty() {
+                continue;
             }
             if g.paused {
                 sampler.reset();
                 g.paused = false;
             }
-            // Read under the lock: a closed pane's job is never read after the app let go of it, and no job
-            // handle outlives this block in this thread.
-            let readings: Vec<(u32, Option<(i64, u64)>)> =
-                g.roots.iter().map(|(pane, job)| (*pane, job.usage())).collect();
-            (readings, g.generation)
+            (g.roots.clone(), g.generation)
         };
+        // Not under the lock either: each program of the panes is opened. A pane closed meanwhile keeps its job a
+        // moment longer here (an agent's is ended by name; pty).
+        let readings: Vec<(u32, Option<(i64, u64)>)> = roots.iter().map(|(pane, job)| (*pane, job.usage(table.as_ref()))).collect();
+        drop(roots);
+        looked = (watched, pids);
         let res = sampler.sample(&readings, Instant::now());
         let mut changed = Vec::new();
         let mut waiting_for_cpu = false;
@@ -536,6 +703,27 @@ mod tests {
         assert_eq!(fmt_cpu(12.4), "12%");
         assert_eq!(fmt_mem(64 << 20), "64MB");
         assert_eq!(fmt_mem(1288 << 20), "1.3GB");
+    }
+
+    #[test]
+    fn a_process_names_its_parent() {
+        let mut child = std::process::Command::new("ping.exe").args(["-n", "5", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let job = Job::new(false).unwrap();
+        let l = job.look_at(child.id()).unwrap();
+        assert_eq!((l.member.parent, l.in_job), (std::process::id(), false));
+        assert_eq!(Some(l.member.started), started_at(child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(job.look_at(child.id()).is_none());
+    }
+
+    #[test]
+    fn running_lists_this_process_as_the_table_does() {
+        let pids = running();
+        assert!(pids.contains(&std::process::id()));
+        let table = process_table();
+        // All but a few that started or ended in between.
+        assert!(pids.iter().filter(|p| !table.contains_key(p)).count() < 20, "{} of {}", pids.len(), table.len());
     }
 
     #[test]

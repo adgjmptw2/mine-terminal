@@ -87,7 +87,10 @@ pub(super) struct Menu {
 
 pub(super) enum Then {
     CloseTab(u32),
-    CloseWindow,
+    /// The window, with what its panes would leave running (ended too when that was chosen).
+    CloseWindow(super::programs::Left),
+    /// Programs of this pane from its list (programs.rs).
+    EndPrograms(PaneId, Vec<nook::procs::Pick>),
     /// Take a workspace out of the list, its tabs closed.
     CloseWs(String),
     /// A multi-line paste into this pane, asked first (confirm_multiline_paste).
@@ -97,10 +100,19 @@ pub(super) enum Then {
 }
 
 pub(super) enum Modal {
-    /// `detail`: a few lines shown in a box under the question (the paste's first lines).
-    Confirm { text: String, detail: Option<String>, ok: &'static str, then: Then },
+    /// `detail`: a few lines shown in a box under the question (the paste's first lines). `also`: a third button, a yes
+    /// that does more.
+    Confirm { text: String, detail: Option<String>, ok: &'static str, also: Option<&'static str>, then: Then },
     /// A question with a text box (mine's promptBox): Enter or OK answers with the text.
     Prompt { title: &'static str, ok: &'static str, input: Entity<crate::text_input::TextInput>, then: super::spaces::Prompted, _sub: Subscription },
+}
+
+/// A question's buttons, left to right.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Choice {
+    No,
+    Also,
+    Yes,
 }
 
 /// The menu's rows (label, enabled), the question box ("shortcuts" or its text), the notices.
@@ -126,11 +138,22 @@ pub(super) struct Toast {
     /// An agent's notice: its logo, and 보기 / 나중에 for its pane.
     agent: Option<nook::agents::Kind>,
     owner: Option<PaneId>,
+    /// What a closed pane left running: 끝내기 / 그대로 두기 for it.
+    left: Option<std::sync::Arc<super::programs::Left>>,
 }
 
 impl Toast {
+    /// What it asks about, if it is about a closed pane's programs.
+    pub(super) fn asks_about(&self) -> Option<&super::programs::Left> {
+        self.left.as_deref()
+    }
+
+    pub(super) fn left(title: String, body: String, left: super::programs::Left) -> Toast {
+        Toast { id: 0, body, kind: ToastKind::Plain, title: Some(title), agent: None, owner: None, left: Some(std::sync::Arc::new(left)) }
+    }
+
     pub(super) fn agent(agent: nook::agents::Kind, title: String, body: String, kind: ToastKind, owner: PaneId) -> Toast {
-        Toast { id: 0, body, kind, title: Some(title), agent: Some(agent), owner: Some(owner) }
+        Toast { id: 0, body, kind, title: Some(title), agent: Some(agent), owner: Some(owner), left: None }
     }
 }
 
@@ -143,7 +166,7 @@ impl Workspace {
     }
 
     pub(super) fn notice_as(&mut self, body: impl Into<String>, kind: ToastKind, cx: &mut Context<Self>) {
-        let t = Toast { id: 0, body: body.into(), kind, title: None, agent: None, owner: None };
+        let t = Toast { id: 0, body: body.into(), kind, title: None, agent: None, owner: None, left: None };
         self.toast(t, TOAST_FOR, cx);
     }
 
@@ -353,26 +376,39 @@ impl Workspace {
         let n = self.tabs[i].root.pane_ids().len();
         if n > 1 {
             let text = format!("칸 {n}개가 있는 탭을 닫을까요?");
-            self.open_modal(Modal::Confirm { text, detail: None, ok: "닫기", then: Then::CloseTab(tab_id) }, window, cx);
+            self.open_modal(Modal::Confirm { text, detail: None, ok: "닫기", also: None, then: Then::CloseTab(tab_id) }, window, cx);
         } else {
             self.close_tab(i, window, cx);
         }
     }
 
-    /// The window's ✕ or Alt+F4: with more than one pane open it asks first (mine's closeWindow).
+    /// The window's ✕ or Alt+F4: with more than one pane open it asks first (mine's closeWindow), and when programs
+    /// would run on without it.
     pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let n = self.panes.len();
-        if self.close_ok || n <= 1 {
+        // Asked already, or answered and about to go (programs.rs end_and_close).
+        if !self.close_ok && (self.modal.is_some() || self.closing_programs) {
+            return false;
+        }
+        let (stay, left) = if self.close_ok { Default::default() } else { self.would_stay() };
+        if self.close_ok || (n <= 1 && stay.is_empty()) {
             // Changes still waiting for their save are written now (a rename just before closing); with none, the file
             // is left as it is (it may be one this run could not read).
             self.save_pending_now();
             return true;
         }
-        if self.modal.is_none() {
-            let text = format!("탭 {}개, 칸 {n}개를 모두 닫을까요?", self.tabs.len());
-            self.open_modal(Modal::Confirm { text, detail: None, ok: "모두 닫기", then: Then::CloseWindow }, window, cx);
-        }
+        let (text, ok) = if n > 1 { (format!("탭 {}개, 칸 {n}개를 모두 닫을까요?", self.tabs.len()), "모두 닫기") } else { ("창을 닫을까요?".to_string(), "닫기") };
+        let detail = (!stay.is_empty()).then(|| format!("닫아도 계속 켜져 있을 수 있는 프로그램 {}개\n{}", stay.len(), nook::procs::names(&stay.iter().collect::<Vec<_>>())));
+        let also = detail.is_some().then_some("프로그램도 끝내고 닫기");
+        self.open_modal(Modal::Confirm { text, detail, ok, also, then: Then::CloseWindow(left) }, window, cx);
         false
+    }
+
+    pub(super) fn close_window(&mut self, window: &mut Window) {
+        self.close_ok = true;
+        self.save_pending_now();
+        crate::before_close(window);
+        window.remove_window();
     }
 
     pub(super) fn open_modal(&mut self, m: Modal, window: &mut Window, cx: &mut Context<Self>) {
@@ -380,20 +416,28 @@ impl Workspace {
         // Nothing floats over a question (its Esc would close that first and hand the keyboard to the pane behind).
         self.theme_panel_close(false, window, cx);
         self.chip_list = false;
+        // The list of programs stays under its own question.
+        if !matches!(m, Modal::Confirm { then: Then::EndPrograms(..), .. }) {
+            self.programs = None;
+        }
         // A divider or tab being dragged stops here (its release must not hand the keyboard to a terminal).
         self.drag = None;
         self.tab_drag = None;
         self.modal = Some(m);
-        self.modal_ok = true;
+        self.modal_at = Choice::Yes;
         window.focus(&self.modal_focus, cx);
         cx.notify();
     }
 
     /// Answers the question box; the keyboard goes back to the pane.
     pub fn answer(&mut self, ok: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose(if ok { Choice::Yes } else { Choice::No }, window, cx);
+    }
+
+    pub fn choose(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.modal.take() else { return };
         cx.notify();
-        if !ok {
+        if choice == Choice::No {
             return self.focus_active(window, cx);
         }
         match m {
@@ -409,11 +453,12 @@ impl Workspace {
                         return self.close_tab(i, window, cx);
                     }
                 }
-                Then::CloseWindow => {
-                    self.close_ok = true;
-                    self.save_pending_now();
-                    crate::before_close(window);
-                    return window.remove_window();
+                Then::CloseWindow(left) => {
+                    if choice == Choice::Also {
+                        self.end_and_close(left, window, cx);
+                    } else {
+                        return self.close_window(window);
+                    }
                 }
                 Then::CloseWs(id) => self.close_ws(&id, window, cx),
                 // The pane may have closed meanwhile (then nothing), or ended (paste_text sends nothing).
@@ -423,6 +468,7 @@ impl Workspace {
                     }
                 }
                 Then::UseReset(name, dir) => self.use_reset(name, dir, cx),
+                Then::EndPrograms(id, picked) => self.end_programs(id, picked, cx),
             },
         }
         self.focus_active(window, cx);
@@ -441,10 +487,13 @@ impl Workspace {
         }
         match ev.keystroke.key.as_str() {
             "escape" => self.answer(false, window, cx),
-            // The button chosen (OK at first): Tab, Shift+Tab and the arrows move between 취소 and OK (mine's dialog).
-            "enter" => self.answer(self.modal_ok, window, cx),
-            "tab" | "left" | "right" => {
-                self.modal_ok = !self.modal_ok;
+            // The button chosen (OK at first): Tab, Shift+Tab and the arrows move along them (mine's dialog).
+            "enter" => self.choose(self.modal_at, window, cx),
+            key @ ("tab" | "left" | "right") => {
+                let all: &[Choice] = if matches!(self.modal, Some(Modal::Confirm { also: Some(_), .. })) { &[Choice::No, Choice::Also, Choice::Yes] } else { &[Choice::No, Choice::Yes] };
+                let at = all.iter().position(|c| *c == self.modal_at).unwrap_or(0);
+                let back = key == "left" || (key == "tab" && ev.keystroke.modifiers.shift);
+                self.modal_at = all[(at + if back { all.len() - 1 } else { 1 }) % all.len()];
                 cx.notify();
             }
             _ => return,
@@ -469,6 +518,22 @@ impl Workspace {
         });
         let Some(act) = found else { return false };
         self.pick(m.generation, act, window, cx);
+        true
+    }
+
+    /// The question's third button, and the button Enter presses. For smokes.
+    pub fn modal_choice(&self) -> (Option<&'static str>, Choice) {
+        (match &self.modal {
+            Some(Modal::Confirm { also, .. }) => *also,
+            _ => None,
+        }, self.modal_at)
+    }
+
+    /// 끝내기 on the notice about what a closed pane left. For smokes.
+    pub fn end_left_behind(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((id, left)) = self.toasts.iter().find_map(|t| Some((t.id, t.left.clone()?))) else { return false };
+        self.close_toast(id, cx);
+        self.end_in(left, cx);
         true
     }
 
@@ -518,6 +583,7 @@ impl Workspace {
                     .when(!primary, |d| d.bg(hex(c().high)).text_color(hex(c().fg)).hover(|s| s.bg(hex(c().highest))))
                     .child(label)
             };
+            let left = t.left.clone();
             let main = div()
                 .flex_1()
                 .min_w_0()
@@ -526,6 +592,23 @@ impl Workspace {
                 .gap(px(4.))
                 .children(t.title.clone().map(|title| div().font_weight(FontWeight::SEMIBOLD).text_color(hex(c().fg)).child(title)))
                 .child(div().text_color(body_color).when(matches!(t.kind, ToastKind::Wait | ToastKind::Done), |d| d.font_weight(FontWeight::SEMIBOLD)).child(t.body.clone()))
+                .when_some(left, |d, left| {
+                    d.child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .mt(px(6.))
+                            .child(button("toast-end", "끝내기", true).on_click(cx.listener(move |ws, _: &ClickEvent, window, cx| {
+                                ws.close_toast(id, cx);
+                                ws.end_in(left.clone(), cx);
+                                ws.refocus(window, cx);
+                            })))
+                            .child(button("toast-leave", "그대로 두기", false).on_click(cx.listener(move |ws, _: &ClickEvent, window, cx| {
+                                ws.close_toast(id, cx);
+                                ws.refocus(window, cx);
+                            }))),
+                    )
+                })
                 .when_some(owner, |d, pane| {
                     d.child(
                         div()
@@ -627,8 +710,9 @@ impl Workspace {
 
     pub(super) fn render_modal(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.modal.as_ref()?;
-        let chosen = self.modal_ok;
-        let button = |id: &'static str, label: &str, primary: bool| {
+        let at = self.modal_at;
+        let button = |id: &'static str, label: &str, choice: Choice| {
+            let primary = choice == Choice::Yes;
             // The one Enter presses has a ring.
             let ring = BoxShadow { color: hex(if primary { c().fg } else { c().accent }), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(2.), inset: false };
             div()
@@ -642,32 +726,36 @@ impl Workspace {
                 .rounded_full()
                 .when(primary, |d| d.bg(hex(c().accent)).text_color(hex(c().on_accent)).font_weight(FontWeight::SEMIBOLD))
                 .when(!primary, |d| d.bg(hex(c().high)).hover(|s| s.bg(hex(c().highest))))
-                .when(primary == chosen, |d| d.shadow(vec![ring]))
+                .when(choice == at, |d| d.shadow(vec![ring]))
                 .child(label.to_string())
         };
         let title = |t: &str| div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).mb(px(14.)).child(t.to_string());
         let body = match m {
-            Modal::Confirm { text, detail, ok, .. } => div().flex().flex_col().child(title(text)).children(detail.as_ref().map(|d| {
+            Modal::Confirm { text, detail, ok, also, then } => div().flex().flex_col().child(title(text)).children(detail.as_ref().map(|d| {
                 div()
+                    .id("modal-detail")
                     .max_h(px(120.))
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .mb(px(14.))
                     .px(px(12.))
                     .py(px(10.))
                     .rounded(px(12.))
                     .bg(hex(c().field))
-                    .font_family("Cascadia Mono")
-                    .text_size(px(12.))
                     .text_color(hex(c().fg2))
-                    .whitespace_nowrap()
+                    // Sentences read as such; what goes to a shell as it will there.
+                    .map(|d| match then {
+                        Then::CloseWindow(_) | Then::EndPrograms(..) => d.max_w(px(440.)),
+                        _ => d.font_family("Cascadia Mono").text_size(px(12.)).whitespace_nowrap(),
+                    })
                     .child(d.clone())
             })).child(
                 div()
                     .flex()
                     .justify_end()
                     .gap(px(8.))
-                    .child(button("modal-cancel", "취소", false).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.answer(false, window, cx))))
-                    .child(button("modal-ok", ok, true).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.answer(true, window, cx)))),
+                    .child(button("modal-cancel", "취소", Choice::No).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.answer(false, window, cx))))
+                    .children(also.map(|label| button("modal-also", label, Choice::Also).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.choose(Choice::Also, window, cx)))))
+                    .child(button("modal-ok", ok, Choice::Yes).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.answer(true, window, cx)))),
             ),
             Modal::Prompt { title: t, ok, input, .. } => {
                 let focused = input.read(cx).focus_handle().is_focused(window);
@@ -692,8 +780,8 @@ impl Workspace {
                             .flex()
                             .justify_end()
                             .gap(px(8.))
-                            .child(button("modal-cancel", "취소", false).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.answer(false, window, cx))))
-                            .child(button("modal-ok", ok, true).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.answer(true, window, cx)))),
+                            .child(button("modal-cancel", "취소", Choice::No).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.answer(false, window, cx))))
+                            .child(button("modal-ok", ok, Choice::Yes).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.answer(true, window, cx)))),
                     )
             }
         };

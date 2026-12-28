@@ -234,7 +234,7 @@ impl Workspace {
         let n = self.accounts.iter().filter(|a| a.vendor == vendor).count() + 1;
         let input = cx.new(|cx| TextInput::new(&format!("{label} {n}"), "", window, cx));
         let sub = cx.subscribe_in(&input, window, |ws, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Submit { .. } => ws.answer(ws.modal_ok, window, cx),
+            InputEvent::Submit { .. } => ws.choose(ws.modal_at, window, cx),
             InputEvent::Cancel => ws.answer(false, window, cx),
             _ => {}
         });

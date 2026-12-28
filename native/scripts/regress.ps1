@@ -25,7 +25,7 @@ if ((Test-Path $ttf) -and -not (Test-Path (Join-Path $fontDir 'PretendardVariabl
 }
 # branch: the smoke makes its own repository under NOOK_SMOKE_BRANCH_ROOT, outside this one (whose .git
 # would answer).
-$all = 'echo', 'ime', 'latency', 'flood', 'exit', 'tabs', 'procmon', 'branch', 'churn', 'stream', 'mem', 'ui', 'links', 'settings', 'workspaces-a', 'workspaces-b', 'agents', 'agent-fail', 'accounts', 'switch', 'shell-agent', 'chips', 'resets', 'themes', 'wallpaper', 'pane-look', 'palette', 'settings-win', 'shots', 'chat', 'pipeline', 'talk'
+$all = 'echo', 'ime', 'latency', 'flood', 'exit', 'tabs', 'procmon', 'programs', 'branch', 'churn', 'stream', 'mem', 'ui', 'links', 'settings', 'workspaces-a', 'workspaces-b', 'agents', 'agent-fail', 'accounts', 'switch', 'shell-agent', 'chips', 'resets', 'themes', 'wallpaper', 'pane-look', 'palette', 'settings-win', 'shots', 'chat', 'pipeline', 'talk'
 # The company build has no resets, shots or pipeline smokes; its own "company" checks what it leaves out.
 if ($Company) { $all = @($all | Where-Object { $_ -notin 'resets', 'shots', 'pipeline', 'talk' }) + 'company' }
 # workspaces-a saves, workspaces-b starts again on the same data folder and checks what came back; the folder
@@ -79,12 +79,11 @@ foreach ($n in $all) {
     $envs.NOOK_SMOKE_RESETS = '1'; $envs.NOOK_CODEX_APP_SERVER = "node $root\tests\fixtures\fake-codex-app-server.mjs"
     $envs.FAKE_RESETS_STATE = $state; $envs.FAKE_RESETS_LOG = $log
   }
-  # wallpaper: test pictures instead of the picker, the user's desktop picture and the network (made by the smoke).
+  # wallpaper: test pictures instead of the picker and the user's desktop picture (made by the smoke).
   if ($n -eq 'wallpaper') {
     $wp = Join-Path $base 'wallpaper-env'
     New-Item -ItemType Directory -Force $wp | Out-Null
     $envs.NOOK_SMOKE_WALLPAPER = Join-Path $wp 'pick.png'; $envs.NOOK_SMOKE_DESKTOP_WALLPAPER = Join-Path $wp 'desktop.png'
-    $envs.NOOK_SMOKE_RANDOM_WALLPAPER = Join-Path $wp 'random.png'
   }
   # palette: the theme panel's own colour (instead of Windows' colour dialog) and a desktop picture for the glass look.
   if ($n -eq 'palette') {
@@ -93,7 +92,7 @@ foreach ($n in $all) {
     $envs.NOOK_SMOKE_COLOR = '#c05030'; $envs.NOOK_SMOKE_DESKTOP_WALLPAPER = Join-Path $wp 'desktop.png'
   }
   # shots: the pictures go next to the results (look at them after a run).
-  if ($n -eq 'shots') { $envs.NOOK_SMOKE_SHOTS = Join-Path $base 'shots' }
+  if ($n -in 'shots', 'programs') { $envs.NOOK_SMOKE_SHOTS = Join-Path $base $n }
   # accounts: a fake home and Headroom folder (the real ~/.claude and Headroom's accounts.toml are never used).
   if ($n -eq 'accounts') {
     $fake = Join-Path $base 'accounts-env'

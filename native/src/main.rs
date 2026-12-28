@@ -54,7 +54,7 @@ use gpui::{App, TitlebarOptions, Window, WindowOptions, prelude::*};
 use gpui_platform::application;
 use workspace::Workspace;
 
-/// The company build (`--features company`): reset credits, the pipeline panel and its settings, online wallpapers
+/// The company build (`--features company`): reset credits, the pipeline panel and its settings
 /// and OpenCode's usage are cut where they start; nothing reaches their code, so the release build leaves it out.
 pub const COMPANY: bool = cfg!(feature = "company");
 

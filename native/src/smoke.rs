@@ -47,6 +47,13 @@ pub fn done() {
     report().done.store(true, Ordering::Release);
 }
 
+/// The window is closing by itself, and the program with it: the result is written here, not by the watcher.
+pub fn done_now() {
+    if let Some(out) = arg("smoke-out").map(PathBuf::from) {
+        write(&out, false);
+    }
+}
+
 fn arg(name: &str) -> Option<String> {
     std::env::args().find_map(|a| a.strip_prefix(&format!("--{name}=")).map(str::to_owned))
 }

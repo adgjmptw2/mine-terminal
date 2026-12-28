@@ -30,7 +30,7 @@ pub(super) fn term_opts(t: &Terminal) -> TermOpts {
 /// The font size in use: settings' font_size with Ctrl+= / Ctrl+- on top, 6 to 48 (mine).
 /// The company build's settings.toml when there is none (main sets it as nook::config's default text, which every
 /// read and save writes into a missing file): mine's default less the [orchestration] table (with the comment above
-/// it), the pipeline panel's key and the random picture in the wallpaper comment.
+/// it), and the pipeline panel's key.
 pub fn company_default_file() -> String {
     let full = nook::config::default_file();
     let head = match full.find("\n[orchestration]") {
@@ -40,7 +40,6 @@ pub fn company_default_file() -> String {
     let mut out: String = head
         .lines()
         .filter(|l| !l.starts_with("toggle-pipeline ="))
-        .map(|l| l.replace("고르거나 랜덤으로 받으면", "고르면"))
         .collect::<Vec<_>>()
         .join("\n");
     out.push('\n');
@@ -220,7 +219,7 @@ impl Workspace {
     /// A paste with a line break, confirm_multiline_paste on: "N줄 붙여넣을까요?" with the first lines (mine).
     pub fn ask_paste(&mut self, id: PaneId, clean: String, window: &mut Window, cx: &mut Context<Self>) {
         let (n, head) = text::paste_preview(&clean);
-        let m = overlays::Modal::Confirm { text: format!("{n}줄 붙여넣을까요?"), detail: Some(head), ok: "붙여넣기", then: overlays::Then::Paste(id, clean) };
+        let m = overlays::Modal::Confirm { text: format!("{n}줄 붙여넣을까요?"), detail: Some(head), ok: "붙여넣기", also: None, then: overlays::Then::Paste(id, clean) };
         self.open_modal(m, window, cx);
     }
 
@@ -315,7 +314,7 @@ mod tests {
     #[test]
     fn company_default_file_has_no_pipeline() {
         let text = super::company_default_file();
-        for gone in ["[orchestration]", "toggle-pipeline", "astra", "파이프라인", "랜덤"] {
+        for gone in ["[orchestration]", "toggle-pipeline", "astra", "파이프라인"] {
             assert!(!text.contains(gone), "{gone} in:\n{text}");
         }
         assert!(text.contains("[keys]\n") && text.contains("\nnew-tab = ") && text.ends_with("\"\n"), "{text}");

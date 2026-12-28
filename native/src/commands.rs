@@ -44,10 +44,11 @@ fn words(id: &str) -> &'static str {
 }
 
 /// Commands without a shortcut of their own (run from the palette only).
-pub const EXTRA: [(&str, &str, &str); 7] = [
+pub const EXTRA: [(&str, &str, &str); 8] = [
     ("settings-file", "settings.toml 열기", "settings file toml edit 파일"),
     ("add-workspace", "작업 공간 추가", "workspace folder add 폴더"),
     ("toggle-status-bar", "아래 상태줄 보이기·숨기기", "status bar footer bottom 상태줄 하단"),
+    ("programs", "이 칸의 프로그램 보기", "programs process task manager port memory kill 프로세스 작업 관리자 포트 메모리 끝내기"),
     ("split-claude", "Claude 오른쪽 분할로", "claude agent split 에이전트 클로드"),
     ("split-codex", "Codex 오른쪽 분할로", "codex agent split 에이전트 코덱스"),
     ("split-agy", "agy 오른쪽 분할로", "agy agent split 에이전트"),

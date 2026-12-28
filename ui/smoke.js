@@ -844,21 +844,6 @@ async function themesScenario(first, api) {
     await sleep(100);
     check(getComputedStyle(pimg).filter === "none" && getComputedStyle(pimg).backgroundSize === "cover", "picture settings back");
   }
-  // The random button (the runner points NOOK_SMOKE_RANDOM_WALLPAPER at a picture: no network): busy while it
-  // runs, then that picture with its source link.
-  if (window.__NOOK.smokeRandomWallpaper) {
-    const rnd = () => document.querySelector('.theme-panel button[data-act="random"]');
-    check(rnd() && rnd().textContent === "랜덤" && !rnd().disabled, "random button");
-    const v0 = api.state.wallpaperV;
-    rnd()?.click();
-    check(rnd() && rnd().disabled && rnd().textContent === "받는 중…", `busy while fetching: ${rnd() && rnd().textContent}`);
-    const got = await until(() => api.state.wallpaperV !== v0 && !api.state.wallpaperFetching && picShown(), 5000);
-    check(got, `random picture in (${api.state.config.theme.wallpaper}, ${JSON.stringify(api.state.wallpaperSource)})`);
-    const src = document.querySelector('.theme-panel [data-act="source"]');
-    check(src && src.textContent === "출처: konachan.net/post/show/1", `source link: ${src && src.textContent}`);
-    check(rnd() && !rnd().disabled && rnd().textContent === "랜덤", "random button back");
-    await shot("picture-random");
-  }
   // Colour themes: a family chip starts at its first variant, pressing it again moves on; the whole page and
   // the terminals change. Then the colour of the background picture.
   {
@@ -939,7 +924,6 @@ async function themesScenario(first, api) {
     if (glassLook) glassLook.click();
     const got = await until(picShown, 5000);
     check(got, `desktop picture used (${api.state.config.theme.wallpaper})`);
-    check(!api.state.wallpaperSource && !document.querySelector('.theme-panel [data-act="source"]'), "no source link for a picture of one's own");
     const t = api.state.config.theme;
     check(t.material === "glass" && t.terminal_opacity === 0.75, `glass set: ${JSON.stringify(t)}`);
     T.toggle();

@@ -1,6 +1,6 @@
 //! The quick theme panel (Ctrl+Shift+,; mine's ui/theme-panel.js): mode, colour (three families of colour themes, a
 //! colour of one's own through Windows' colour dialog, the background picture's), the terminal's tone, material,
-//! opacities, the background picture (pick, random, desktop, clear; darkness, blur, fit) and the agents' pictures.
+//! opacities, the background picture (pick, desktop, clear; darkness, blur, fit) and the agents' pictures.
 //! Every change shows at once; saving to settings.toml waits a moment while a slider moves (and a reload meanwhile
 //! keeps the slider's value).
 
@@ -75,6 +75,7 @@ impl Workspace {
             return self.theme_panel_close(true, window, cx);
         }
         self.menu = None;
+        self.programs = None;
         self.close_palette(false, window, cx);
         self.theme_panel = Some(ThemePanel::default());
         cx.notify();
@@ -467,8 +468,6 @@ impl Workspace {
                     ),
             )
             .into_any_element();
-        let fetching = self.backdrop.fetching;
-        let source = if has_pic { self.backdrop.source.clone() } else { String::new() };
         let picture = div()
             .flex()
             .flex_wrap()
@@ -477,15 +476,6 @@ impl Workspace {
                 ws.flush_theme(window, cx);
                 ws.pick_wallpaper(window, cx);
             })))
-            // The company build fetches nothing from the web.
-            .children((!crate::COMPANY).then(|| {
-                button("wp-random", if fetching { "받는 중…".into() } else { "랜덤".into() }, !fetching).tooltip(hint("konachan.net에서 그림 하나를 받아 씀")).when(!fetching, |d| {
-                    d.on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
-                        ws.flush_theme(window, cx);
-                        ws.random_wallpaper(window, cx);
-                    }))
-                })
-            }))
             .child(button("wp-desktop", "바탕화면".into(), true).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
                 ws.flush_theme(window, cx);
                 ws.desktop_wallpaper(window, cx);
@@ -507,25 +497,6 @@ impl Workspace {
         }
         rows = rows.child(row("터미널 바탕", slider("terminal_opacity", cx)));
         rows = rows.child(row("배경 그림", picture));
-        if !crate::COMPANY && !source.is_empty() {
-            let shown = source.trim_start_matches("https://").to_string();
-            rows = rows.child(row(
-                "",
-                div()
-                    .id("tp-source")
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(12.))
-                    .text_color(hex(c().accent))
-                    .child(format!("출처: {shown}"))
-                    .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| ws.open_link(&source, cx)))
-                    .into_any_element(),
-            ));
-        }
         if has_pic {
             rows = rows.child(row("어둡게", slider("wallpaper_dim", cx)));
             rows = rows.child(row("블러", slider("wallpaper_blur", cx)));

@@ -61,6 +61,7 @@ impl Workspace {
             return;
         }
         self.menu = None;
+        self.programs = None;
         self.close_palette(false, window, cx);
         self.theme_panel_close(false, window, cx);
         let t = self.config.terminal.clone();

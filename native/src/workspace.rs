@@ -16,6 +16,7 @@ mod home;
 mod overlays;
 mod palette;
 mod pipeline;
+mod programs;
 mod settings;
 mod settings_win;
 mod sidebar;
@@ -30,6 +31,7 @@ mod usage_chips;
 mod wallpaper;
 
 pub use chat::Phase;
+pub use overlays::Choice;
 pub use pipeline::test_events_ok;
 pub use settings::company_default_file;
 pub use settings_win::settings_section_id;
@@ -363,7 +365,16 @@ pub struct Workspace {
     modal: Option<overlays::Modal>,
     modal_focus: FocusHandle,
     /// The question box's button that Enter presses: OK (true) or 취소; Tab and the arrows move it.
-    modal_ok: bool,
+    modal_at: overlays::Choice,
+    /// The list of a pane's programs, open (programs.rs), and how many times one was read.
+    programs: Option<programs::Programs>,
+    programs_read: u64,
+    /// Where each pane's CPU·memory chip was drawn last.
+    stat_boxes: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
+    /// The jobs of panes closed a moment ago, looked at once for what still runs there.
+    closed_jobs: Vec<(std::time::Instant, Arc<nook::procmon::Job>)>,
+    /// The programs the window leaves are being ended; it closes after them.
+    closing_programs: bool,
     toasts: Vec<overlays::Toast>,
     next_toast: u32,
     /// The window may close without asking (answered yes).
@@ -538,7 +549,12 @@ impl Workspace {
             menu_generation: 0,
             modal: None,
             modal_focus: cx.focus_handle(),
-            modal_ok: true,
+            modal_at: overlays::Choice::Yes,
+            programs: None,
+            programs_read: 0,
+            stat_boxes: Rc::default(),
+            closed_jobs: Vec::new(),
+            closing_programs: false,
             toasts: Vec::new(),
             next_toast: 1,
             close_ok: false,
@@ -1030,6 +1046,7 @@ impl Workspace {
         }
         // The menu goes with a tab switch; the find bar too when its pane is not in the tab shown (mine).
         self.menu = None;
+        self.programs = None;
         if self.find.as_ref().is_some_and(|f| !shown.contains(&f.pane)) {
             self.forget_find(cx);
         }
@@ -1137,8 +1154,10 @@ impl Workspace {
             self.forget_find(cx);
         }
         self.drop_menu_of(id);
+        self.note_programs(&[id]);
         let Some(p) = self.panes.remove(&id) else { return };
         p.engine.close();
+        self.left_behind(&p, cx);
         self.git.remove(id);
         self.agent_gone(id, cx);
         self.switch_forget(id);
@@ -1179,9 +1198,12 @@ impl Workspace {
         if self.find.as_ref().is_some_and(|f| t.root.pane_ids().contains(&f.pane)) {
             self.forget_find(cx);
         }
-        for id in self.tabs[i].root.pane_ids() {
+        let ids = self.tabs[i].root.pane_ids();
+        self.note_programs(&ids);
+        for id in ids {
             if let Some(p) = self.panes.remove(&id) {
                 p.engine.close();
+                self.left_behind(&p, cx);
                 self.git.remove(id);
                 self.agent_gone(id, cx);
                 self.switch_forget(id);
@@ -1399,6 +1421,10 @@ impl Workspace {
         if self.menu.is_some() && ev.keystroke.key == "escape" {
             cx.stop_propagation();
             return self.close_menu(window, cx);
+        }
+        if self.programs.is_some() && self.modal.is_none() && ev.keystroke.key == "escape" {
+            cx.stop_propagation();
+            return self.close_programs(cx);
         }
         if self.chip_list && ev.keystroke.key == "escape" {
             cx.stop_propagation();
@@ -1671,7 +1697,19 @@ impl Workspace {
                 Some(c) => format!("{c} · {mem}"),
                 None => mem.clone(),
             };
-            chips = chips.child(detail(text, c().tile_muted).id(("chip-stat", id)).tooltip(hint("이 칸의 셸과 그 아래 프로세스 (CPU는 PC 전체 기준)")));
+            let boxes = Rc::clone(&self.stat_boxes);
+            let open = self.programs.as_ref().is_some_and(|l| l.pane() == id);
+            chips = chips.child(
+                detail(text, c().tile_muted)
+                    .id(("chip-stat", id))
+                    .relative()
+                    .rounded(px(6.))
+                    .when(open, |d| d.bg(c().tile_ink(0.1)).text_color(hex(c().tile_fg)))
+                    .hover(|s| s.bg(c().tile_ink(0.1)).text_color(hex(c().tile_fg)))
+                    .child(canvas(move |b, _, _| { boxes.borrow_mut().insert(id, b); }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                    .tooltip(hint("누르면 이 칸의 프로그램이 보여요 (CPU는 PC 전체 기준)"))
+                    .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| ws.toggle_programs(id, cx))),
+            );
         }
         // No accent among these: a drop shadow is filled under the whole card, and a see-through terminal showed the
         // ring's colour as a haze over all of its text.
@@ -1762,6 +1800,7 @@ impl Workspace {
     fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Filled again by the cards drawn this frame (none on the home screen).
         self.cards.borrow_mut().clear();
+        self.stat_boxes.borrow_mut().clear();
         let Some(t) = self.active_tab() else {
             // min_w_0: a long session title (cut with … in its row) must not widen home past the window and push its
             // right column out of sight.
@@ -1898,6 +1937,7 @@ impl Render for Workspace {
             .children(self.render_toasts(window, cx))
             .children(self.render_find(window, cx))
             .children(self.render_chip_list(window, cx))
+            .children(self.render_programs(window, cx))
             .children(self.render_menu(window, cx))
             .children(self.render_theme_panel(window, cx))
             .children(self.render_palette(window, cx))

@@ -5,17 +5,15 @@
 //! blurred once per change on a background thread; painting it costs one textured quad (a few for tile), never a
 //! terminal redraw.
 //!
-//! Also here: making a file the background picture (picked, Windows' desktop picture, a random one), clearing it,
-//! and taking its colour (wallpaper_seed.rs). Test runs take NOOK_SMOKE_WALLPAPER / NOOK_SMOKE_DESKTOP_WALLPAPER /
-//! NOOK_SMOKE_RANDOM_WALLPAPER instead of the picker, the user's desktop and the network (mine's smokes).
+//! Also here: making a file the background picture (picked, Windows' desktop picture), clearing it,
+//! and taking its colour (wallpaper_seed.rs). Test runs take NOOK_SMOKE_WALLPAPER / NOOK_SMOKE_DESKTOP_WALLPAPER
+//! instead of the picker and the user's desktop (mine's smokes).
 
 use super::*;
 use gpui::{AnyElement, RenderImage, fill, size};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// A random picture on its way (mine's RANDOM_DL).
-const RANDOM_DL: &str = "wallpaper.dl";
 /// The longest side kept: sharp (a 4K or 5K picture would hold 30-60 MB), and before a blur (it hides the detail).
 const SHARP_MAX: u32 = 2560;
 const BLUR_MAX: u32 = 960;
@@ -64,13 +62,10 @@ pub(super) struct Backdrop {
     dropped: Vec<Arc<RenderImage>>,
     /// Glass's glow for (bg, accent, tertiary).
     glow: Option<((u32, u32, u32), Arc<RenderImage>)>,
-    /// Where a random picture came from (its page; mine's 출처), "" otherwise.
-    pub source: String,
-    pub fetching: bool,
     /// The generation of a picture being checked and put in (use_wallpaper), if one is.
     installing: Option<u64>,
-    /// Moves on with each picture put in or cleared: a random one, a picture being checked or a colour being taken
-    /// that started before is dropped (mine's wallpaper_gen).
+    /// Moves on with each picture put in or cleared: a picture being checked or a colour being taken that started
+    /// before is dropped.
     generation: u64,
     /// How long the last picture took to load (decode, scale, blur), for smokes.
     pub load_ms: f64,
@@ -490,10 +485,8 @@ impl Workspace {
     /// A picture being put in now belongs to an older choice (the file set another): dropped when it finishes.
     pub(super) fn backdrop_superseded(&mut self) {
         self.backdrop.generation += 1;
-        // Nothing is being put in any more (a colour asked of the picture is taken from the one shown), and where an
-        // old random picture came from no longer applies.
+        // Nothing is being put in any more (a colour asked of the picture is taken from the one shown).
         self.backdrop.installing = None;
-        self.backdrop.source.clear();
     }
 
     /// Writes `theme` into settings.toml and applies it (mine's save_theme); false if refused. Only the keys it
@@ -547,15 +540,10 @@ impl Workspace {
     /// Makes `src` the background picture (mine's use_wallpaper): on a background thread it is decoded through
     /// (a file that only looks like a picture is refused before anything changes), made ready to show (and its
     /// colour taken when the theme follows the picture) and copied aside; then settings.toml takes the new name and
-    /// only then the earlier picture is replaced. `source`: where a random picture came from.
-    pub fn use_wallpaper(&mut self, src: &Path, source: &str, window: &Window, cx: &mut Context<Self>) {
-        self.use_wallpaper_from(src, source, false, window, cx);
-    }
-
-    /// `use_wallpaper`; `remove`: the file is a download of ours, deleted once read (kept or refused). Each request
-    /// takes the next generation: one started before it (or a clear, a reset) is dropped whenever it finishes.
-    fn use_wallpaper_from(&mut self, src: &Path, source: &str, remove: bool, window: &Window, cx: &mut Context<Self>) {
-        let (src, source, data) = (src.to_path_buf(), source.to_string(), nook::paths::data_dir());
+    /// only then the earlier picture is replaced. Each request takes the next generation: one started before it (or a
+    /// clear, a reset) is dropped whenever it finishes.
+    pub fn use_wallpaper(&mut self, src: &Path, window: &Window, cx: &mut Context<Self>) {
+        let (src, data) = (src.to_path_buf(), nook::paths::data_dir());
         self.backdrop.generation += 1;
         let generation = self.backdrop.generation;
         self.backdrop.installing = Some(generation);
@@ -572,9 +560,6 @@ impl Workspace {
                     let name = nook::wallpaper::stage_bytes_as(&bytes, &data, &own)?;
                     Ok((name, prepared))
                 });
-                if remove {
-                    let _ = std::fs::remove_file(&src);
-                }
                 let (name, prepared) = r?;
                 Ok::<_, String>((name, prepared, t0.elapsed().as_secs_f64() * 1000.))
             }
@@ -591,7 +576,7 @@ impl Workspace {
                     }
                     ws.backdrop.installing = None;
                     match r {
-                        Ok((name, prepared, ms)) => ws.commit_wallpaper(name, &own, prepared, ms, &source, window, cx),
+                        Ok((name, prepared, ms)) => ws.commit_wallpaper(name, &own, prepared, ms, window, cx),
                         Err(e) => {
                             ws.backdrop.colour_wanted = None;
                             ws.notice(e, cx);
@@ -606,8 +591,7 @@ impl Workspace {
     /// The checked picture goes in: settings first, then its staged file; its prepared image shown at once (no
     /// second decode) unless the blur or fit changed meanwhile; its colour made the theme's when the theme follows
     /// the picture or the colour was asked for while it was on its way.
-    #[allow(clippy::too_many_arguments)]
-    fn commit_wallpaper(&mut self, name: &str, own: &str, prepared: Prepared, ms: f64, source: &str, window: &Window, cx: &mut Context<Self>) {
+    fn commit_wallpaper(&mut self, name: &str, own: &str, prepared: Prepared, ms: f64, window: &Window, cx: &mut Context<Self>) {
         let data = nook::paths::data_dir();
         let old = self.config.theme.clone();
         let mut t = old.clone();
@@ -623,7 +607,6 @@ impl Workspace {
             return;
         }
         self.backdrop.installed += 1;
-        self.backdrop.source = source.to_string();
         self.backdrop.load_ms = ms;
         let seed = prepared.seed.clone();
         let now = self.showing(window);
@@ -648,7 +631,7 @@ impl Workspace {
     pub fn pick_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if crate::smoke::name().is_some() {
             if let Some(src) = nook::paths::env("NOOK_SMOKE_WALLPAPER").map(PathBuf::from) {
-                self.use_wallpaper(&src, "", window, cx);
+                self.use_wallpaper(&src, window, cx);
             }
             return;
         }
@@ -667,7 +650,7 @@ impl Workspace {
                 ws.update(app, |ws, cx| {
                     ws.picking = false;
                     if let Ok(Some(src)) = r {
-                        ws.use_wallpaper(&src, "", window, cx);
+                        ws.use_wallpaper(&src, window, cx);
                     }
                 })
             });
@@ -679,59 +662,12 @@ impl Workspace {
     pub fn desktop_wallpaper(&mut self, window: &Window, cx: &mut Context<Self>) {
         let src = if crate::smoke::name().is_some() { nook::paths::env("NOOK_SMOKE_DESKTOP_WALLPAPER").map(PathBuf::from) } else { nook::wallpaper::desktop() };
         match src {
-            Some(src) => self.use_wallpaper(&src, "", window, cx),
+            Some(src) => self.use_wallpaper(&src, window, cx),
             None => self.notice("Windows 바탕화면 그림을 찾지 못했습니다", cx),
         }
     }
 
-    /// A random picture from the web (a test run copies NOOK_SMOKE_RANDOM_WALLPAPER instead), in the background.
-    pub fn random_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::COMPANY || self.backdrop.fetching {
-            return;
-        }
-        self.backdrop.fetching = true;
-        cx.notify();
-        // A picture put in or cleared after this press wins over the download.
-        self.backdrop.generation += 1;
-        let generation = self.backdrop.generation;
-        // A file of its own (a second press while this one is still being checked must not take it away).
-        let dest = nook::paths::data_dir().join(format!("{RANDOM_DL}.{generation}"));
-        let smoke = crate::smoke::name().is_some().then(|| nook::paths::env("NOOK_SMOKE_RANDOM_WALLPAPER").map(PathBuf::from));
-        let task = cx.background_executor().spawn({
-            let dest = dest.clone();
-            async move {
-                match smoke {
-                    Some(Some(src)) => std::fs::copy(&src, &dest).map(|_| nook::wallpaper::random::source_page(1)).map_err(|e| e.to_string()),
-                    Some(None) => Err("smoke: NOOK_SMOKE_RANDOM_WALLPAPER가 없음".to_string()),
-                    None => std::fs::create_dir_all(nook::paths::data_dir()).map_err(|e| e.to_string()).and_then(|_| nook::wallpaper::random::fetch(&dest)),
-                }
-            }
-        });
-        cx.spawn_in(window, async move |ws: WeakEntity<Workspace>, cx: &mut AsyncWindowContext| {
-            let got = task.await;
-            let _ = cx.update(|window, app| {
-                ws.update(app, |ws, cx| {
-                    ws.backdrop.fetching = false;
-                    match got {
-                        // The user put in or cleared a picture meanwhile: theirs stays, a late failure is not news.
-                        _ if generation != ws.backdrop.generation => {
-                            let _ = std::fs::remove_file(&dest);
-                        }
-                        // The download is deleted once it has been read.
-                        Ok(source) => ws.use_wallpaper_from(&dest, &source, true, window, cx),
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&dest);
-                            ws.notice(format!("랜덤 그림을 받지 못했습니다: {e}"), cx);
-                        }
-                    }
-                    cx.notify();
-                })
-            });
-        })
-        .detach();
-    }
-
-    /// No background picture (a random one on its way is dropped too).
+    /// No background picture (one on its way in is dropped too).
     pub fn clear_wallpaper(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.backdrop.generation += 1;
         self.backdrop.installing = None;
@@ -740,7 +676,6 @@ impl Workspace {
         t.wallpaper.clear();
         if self.save_theme(t, window, cx) {
             nook::wallpaper::clear(&nook::paths::data_dir());
-            self.backdrop.source.clear();
         }
     }
 
@@ -818,16 +753,16 @@ impl Workspace {
         &self.config.theme
     }
 
-    /// (the picture's name in settings, loaded, its size, last load ms, fetching, source). For smokes.
     /// Pictures put in so far. For smokes.
     pub fn wallpapers_installed(&self) -> u64 {
         self.backdrop.installed
     }
 
-    pub fn wallpaper_state(&self) -> (String, bool, (f32, f32), f64, bool, String) {
+    /// (the picture's name in settings, loaded, its size, last load ms). For smokes.
+    pub fn wallpaper_state(&self) -> (String, bool, (f32, f32), f64) {
         let b = &self.backdrop;
         let loaded = b.picture.as_ref().is_some_and(|p| self.wanted_picture().as_ref() == Some(&p.key)) && b.loading.is_none();
-        (self.config.theme.wallpaper.clone(), loaded, b.picture.as_ref().map_or((0., 0.), |p| p.size), b.load_ms, b.fetching, b.source.clone())
+        (self.config.theme.wallpaper.clone(), loaded, b.picture.as_ref().map_or((0., 0.), |p| p.size), b.load_ms)
     }
 }
 

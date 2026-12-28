@@ -28,8 +28,8 @@ raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [features]
-# The company build (scripts/package.ps1): no reset credits, no pipeline panel or 오케스트레이션 settings, no online
-# wallpapers, no OpenCode usage. Each is cut where it starts (crate::COMPANY), so the release build drops its code.
+# The company build (scripts/package.ps1): no reset credits, no pipeline panel or 오케스트레이션 settings, no
+# OpenCode usage. Each is cut where it starts (crate::COMPANY), so the release build drops its code.
 company = []
 
 [build-dependencies]

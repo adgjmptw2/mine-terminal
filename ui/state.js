@@ -23,10 +23,6 @@ export const S = {
   look: null,
   /** Bumped when the background picture changes (the page's image cache). */
   wallpaperV: Date.now(),
-  /** { name, url }: the page the picture `name` came from when the random button fetched it; this run only. */
-  wallpaperSource: null,
-  /** A random picture is being fetched. */
-  wallpaperFetching: false,
   /** [{ id, name, path, color, accounts, activeTab (runtime tab id) }] */
   workspaces: [],
   /** The last git branch reported for each workspace (kept when its tabs are closed). */

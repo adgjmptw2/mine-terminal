@@ -65,6 +65,7 @@ impl Workspace {
         }
         // One floating thing at a time.
         self.menu = None;
+        self.programs = None;
         self.theme_panel_close(false, window, cx);
         // Its account rows from the list as it is now (Headroom's window edits it too; the account menu reads it too).
         self.reload_accounts(cx);
@@ -292,6 +293,11 @@ impl Workspace {
             }
             "add-workspace" => self.add_ws(window, cx),
             "toggle-status-bar" => self.toggle_status_bar(window, cx),
+            "programs" => {
+                if let Some(id) = self.focused() {
+                    self.toggle_programs(id, cx);
+                }
+            }
             _ => {
                 if let Some(kind) = id.strip_prefix("split-").and_then(|k| match k {
                     "claude" => Some(Kind::Claude),

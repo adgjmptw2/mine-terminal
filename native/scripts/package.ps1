@@ -2,8 +2,8 @@
 <#
 .SYNOPSIS
   Builds mine-native twice, the default build and the company build (`--features company`: no reset credits, no
-  pipeline panel or 오케스트레이션 settings, no online wallpapers, no OpenCode usage), and writes a zip of each for a
-  GitHub release: the exe, Microsoft's ConPTY (conpty.dll, OpenConsole.exe), the Pretendard font and the licenses.
+  pipeline panel or 오케스트레이션 settings, no OpenCode usage), and writes a zip of each for a GitHub
+  release: the exe, Microsoft's ConPTY (conpty.dll, OpenConsole.exe), the Pretendard font and the licenses.
 
   Files come only from the builds, the repository and vendor-bin\ (get-conpty.ps1's and get-assets.ps1's checked
   downloads), never from an app folder (data, pictures). The zips are put together in a folder of this run's own
@@ -133,7 +133,7 @@ try {
 
   # The company exe must not carry the parts it leaves out (their URLs, commands and the group chat's agent); the
   # default exe must (so it is not a company build under the default name). Neither may carry the builder's folders.
-  $marks = 'konachan', 'opencode.ai/inference', '/limit-reset', 'mine-chat', 'rateLimitResetCredit/consume'
+  $marks = 'opencode.ai/inference', '/limit-reset', 'mine-chat', 'rateLimitResetCredit/consume'
   # (as UTF-8 and as UTF-16, each byte read as one character, like the exe's below).
   $own = @($env:USERPROFILE, $root) | ForEach-Object { $_; $_.Replace('\', '/') } | ForEach-Object {
     [Text.Encoding]::Latin1.GetString([Text.Encoding]::UTF8.GetBytes($_)); [Text.Encoding]::Latin1.GetString([Text.Encoding]::Unicode.GetBytes($_))

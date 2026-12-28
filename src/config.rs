@@ -818,7 +818,7 @@ pub fn default_file() -> String {
     s += &format!("chrome_opacity = {}\n", th.chrome_opacity);
     s += "# 터미널 바탕 불투명도 (0~1, 0이면 배경 그림이 그대로 비침)\n";
     s += &format!("terminal_opacity = {:.1}\n", th.terminal_opacity);
-    s += "# 배경 그림 (테마 창에서 고르거나 랜덤으로 받으면 data 폴더에 복사됨, 비우면 없음)\n";
+    s += "# 배경 그림 (테마 창에서 고르면 data 폴더에 복사됨, 비우면 없음)\n";
     s += &format!("wallpaper = {}\n", toml_str(&th.wallpaper));
     s += "# 에이전트 아이콘: \"character\"(캐릭터 그림) 또는 \"logo\"\n";
     s += &format!("icons = {}\n", toml_str(&th.icons));

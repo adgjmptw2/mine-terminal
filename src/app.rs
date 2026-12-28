@@ -47,9 +47,6 @@ pub enum UserEvent {
     Branches(Vec<(u32, Option<String>)>),
     /// A line from the side chat's program, or its end.
     Chat(crate::chat::Out),
-    /// A random picture was fetched to the file (with its source page), or could not be. The number is the
-    /// picture generation it was asked in.
-    RandomWallpaper(u64, Result<(PathBuf, String), String>),
     /// A ready message from the pipeline panel's reader.
     Pipeline(String),
     /// Enter for pane `id`, a moment after a room's message was pasted into it.
@@ -66,8 +63,6 @@ pub struct Options {
 
 const BG: (u8, u8, u8, u8) = (0x10, 0x14, 0x18, 0xff);
 
-/// Where a random picture lands before it is checked and copied like a picked one.
-const RANDOM_DL: &str = "wallpaper.dl";
 const BG_LIGHT: (u8, u8, u8, u8) = (0xf4, 0xf6, 0xfa, 0xff);
 
 /// The window colour before the page draws: the theme's background, so a light theme does not flash dark.
@@ -153,10 +148,6 @@ struct App {
     resets_wake: Option<std::sync::mpsc::Sender<()>>,
     /// A reset is being used: a second click waits for it.
     resetting: Arc<AtomicBool>,
-    /// A random picture is being fetched: a second click waits for it.
-    wallpaper_fetching: bool,
-    /// Counts pictures put in or cleared; a random picture asked for before the latest change is dropped.
-    wallpaper_gen: u64,
 }
 
 pub fn run(opts: Options) -> ! {
@@ -218,7 +209,6 @@ pub fn run(opts: Options) -> ! {
             "workspaces": if keep_workspaces(opts.smoke.is_some()) { crate::workspaces::load(&crate::workspaces::path()) } else { None },
             "smokeWorkspaces": opts.smoke.is_some() && keep_workspaces(true),
             "smokeWallpaper": opts.smoke.is_some() && paths::env("NOOK_SMOKE_WALLPAPER").is_some(),
-            "smokeRandomWallpaper": opts.smoke.is_some() && paths::env("NOOK_SMOKE_RANDOM_WALLPAPER").is_some(),
             "smokePick": opts
                 .smoke
                 .as_ref()
@@ -355,8 +345,6 @@ pub fn run(opts: Options) -> ! {
         last_attention: None,
         resets_wake: None,
         resetting: Arc::new(AtomicBool::new(false)),
-        wallpaper_fetching: false,
-        wallpaper_gen: 0,
     };
     if opts.smoke.is_none() || paths::env("NOOK_SMOKE_USAGE").is_some() {
         start_usage_thread(app.proxy.clone(), Arc::clone(&app.accounts), Arc::clone(&app.visible));
@@ -417,7 +405,6 @@ pub fn run(opts: Options) -> ! {
                     app.post(&ipc::pane_branch(id, b.as_deref()));
                 }
             }
-            Event::UserEvent(UserEvent::RandomWallpaper(generation, got)) => app.random_wallpaper_done(generation, got),
             Event::UserEvent(UserEvent::Pipeline(m)) => app.post(&m),
             Event::UserEvent(UserEvent::PipelineEnter(id)) => {
                 app.enter_pending.remove(&id);
@@ -583,10 +570,9 @@ impl App {
                     crate::dialog::pick_image(self.hwnd() as isize, "배경 그림")
                 };
                 if let Some(src) = src {
-                    self.use_wallpaper(&src, "");
+                    self.use_wallpaper(&src);
                 }
             }
-            In::RandomWallpaper => self.random_wallpaper(),
             In::ChatStart { cli, cwd, accounts, resume } => {
                 self.chat_start(&cli, cwd.as_deref(), accounts.unwrap_or_default(), resume.as_deref())
             }
@@ -648,17 +634,16 @@ impl App {
                     crate::wallpaper::desktop()
                 };
                 match src {
-                    Some(src) => self.use_wallpaper(&src, ""),
+                    Some(src) => self.use_wallpaper(&src),
                     None => self.post(&ipc::notice("Windows 바탕화면 그림을 찾지 못했습니다", "warn")),
                 }
             }
             In::ClearWallpaper => {
-                self.wallpaper_gen += 1;
                 let mut t = self.config.theme.clone();
                 t.wallpaper.clear();
                 if self.save_theme(t) {
                     crate::wallpaper::clear(&paths::data_dir());
-                    self.post(&ipc::wallpaper("", now_ms(), ""));
+                    self.post(&ipc::wallpaper("", now_ms()));
                 }
             }
             In::SaveWorkspaces { state } => {
@@ -895,10 +880,6 @@ impl App {
         }
         self.own_write = None;
         let loaded = config::load(&config::path(), Some(&self.config));
-        // A picture named or cleared in the file by hand is the user's latest word: a random one on its way is late.
-        if loaded.config.theme.wallpaper != self.config.theme.wallpaper {
-            self.wallpaper_gen += 1;
-        }
         self.config = loaded.config.clone();
         self.post(&ipc::config(&loaded));
     }
@@ -1140,7 +1121,7 @@ impl App {
 
     /// Makes `src` the background picture. It is checked and copied aside first; the earlier one is replaced only
     /// after settings.toml has taken the new name (a refused file has been reported and the page put back).
-    fn use_wallpaper(&mut self, src: &Path, source: &str) {
+    fn use_wallpaper(&mut self, src: &Path) {
         let data = paths::data_dir();
         match crate::wallpaper::stage(src, &data) {
             Ok(name) => {
@@ -1155,51 +1136,11 @@ impl App {
                     self.post(&ipc::notice(&e, "warn"));
                     self.save_theme(old);
                 } else {
-                    // A random picture still on its way is now older than this one.
-                    self.wallpaper_gen += 1;
-                    self.post(&ipc::wallpaper(name, now_ms(), source));
+                    self.post(&ipc::wallpaper(name, now_ms()));
                 }
             }
             Err(e) => self.post(&ipc::notice(&e, "warn")),
         }
-    }
-
-    /// The random button: fetch on a thread of its own (smoke runs take NOOK_SMOKE_RANDOM_WALLPAPER instead of the
-    /// network), then `random_wallpaper_done`.
-    fn random_wallpaper(&mut self) {
-        if self.wallpaper_fetching {
-            return;
-        }
-        self.wallpaper_fetching = true;
-        self.post(&ipc::wallpaper_fetch(true));
-        let dest = paths::data_dir().join(RANDOM_DL);
-        let generation = self.wallpaper_gen;
-        let proxy = self.proxy.clone();
-        let smoke = self.smoke.then(|| paths::env("NOOK_SMOKE_RANDOM_WALLPAPER").map(PathBuf::from));
-        std::thread::spawn(move || {
-            let got = match smoke {
-                Some(Some(src)) => std::fs::copy(&src, &dest)
-                    .map(|_| crate::wallpaper::random::source_page(1))
-                    .map_err(|e| e.to_string()),
-                Some(None) => Err("smoke: NOOK_SMOKE_RANDOM_WALLPAPER가 없음".to_string()),
-                None => std::fs::create_dir_all(paths::data_dir())
-                    .map_err(|e| e.to_string())
-                    .and_then(|_| crate::wallpaper::random::fetch(&dest)),
-            };
-            let _ = proxy.send_event(UserEvent::RandomWallpaper(generation, got.map(|source| (dest, source))));
-        });
-    }
-
-    fn random_wallpaper_done(&mut self, generation: u64, got: Result<(PathBuf, String), String>) {
-        self.wallpaper_fetching = false;
-        match got {
-            // The user put in or cleared a picture meanwhile: theirs stays, and a late failure is not news.
-            _ if generation != self.wallpaper_gen => {}
-            Ok((file, source)) => self.use_wallpaper(&file, &source),
-            Err(e) => self.post(&ipc::notice(&format!("랜덤 그림을 받지 못했습니다: {e}"), "warn")),
-        }
-        let _ = std::fs::remove_file(paths::data_dir().join(RANDOM_DL));
-        self.post(&ipc::wallpaper_fetch(false));
     }
 
     /// The accounts a program started for a workspace gets (its names; a tool left out, or a name no longer listed,

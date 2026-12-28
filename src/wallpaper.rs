@@ -4,8 +4,6 @@
 
 use std::path::Path;
 
-pub mod random;
-
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 5120 * 2880;
 const NAMES: [&str; 3] = ["wallpaper.png", "wallpaper.jpg", "wallpaper.webp"];

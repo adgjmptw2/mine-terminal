@@ -100,9 +100,6 @@ pub enum In {
     PickWallpaper,
     /// Use the Windows desktop's picture as the background (answered like `pick-wallpaper`).
     DesktopWallpaper,
-    /// Fetch a random picture from konachan.net and use it (`wallpaper-fetch` busy, then `wallpaper` with its
-    /// source page, or a notice; `wallpaper-fetch` not busy at the end either way).
-    RandomWallpaper,
     /// Start the side chat's program ("claude" or "codex") in the workspace folder with its accounts (answered with
     /// `chat-started` or `chat-error`); any earlier chat ends.
     ChatStart {
@@ -307,15 +304,9 @@ pub fn pane_branch(id: u32, branch: Option<&str>) -> String {
     json!({"t": "pane-branch", "id": id, "branch": branch}).to_string()
 }
 
-/// The background picture after picking or clearing: its name ("" = none), a version for the page's cache, and
-/// the page it came from when the random button fetched it ("" otherwise).
-pub fn wallpaper(name: &str, version: u64, source: &str) -> String {
-    json!({"t": "wallpaper", "name": name, "v": version, "source": source}).to_string()
-}
-
-/// Whether a random picture is being fetched.
-pub fn wallpaper_fetch(busy: bool) -> String {
-    json!({"t": "wallpaper-fetch", "busy": busy}).to_string()
+/// The background picture after picking or clearing: its name ("" = none) and a version for the page's cache.
+pub fn wallpaper(name: &str, version: u64) -> String {
+    json!({"t": "wallpaper", "name": name, "v": version}).to_string()
 }
 
 /// A short message for the page to show (kind "err" or "warn").

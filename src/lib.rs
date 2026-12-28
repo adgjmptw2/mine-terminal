@@ -17,6 +17,7 @@ pub mod ipc;
 pub mod paths;
 pub mod pipeline;
 pub mod procmon;
+pub mod procs;
 pub mod pty;
 pub mod resets;
 pub mod shell;

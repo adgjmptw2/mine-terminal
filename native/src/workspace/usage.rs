@@ -367,7 +367,7 @@ impl Workspace {
             self.on_reading(Reading::ResetUsed(json!({"name": name, "error": "그 Codex 계정이 없습니다"})), cx);
             return;
         };
-        self.open_modal(overlays::Modal::Confirm { text: format!("GPT 한도를 초기화할까요?{who}"), detail, ok: "초기화", then: overlays::Then::UseReset(name.to_string(), dir) }, window, cx);
+        self.open_modal(overlays::Modal::Confirm { text: format!("GPT 한도를 초기화할까요?{who}"), detail, ok: "초기화", also: None, then: overlays::Then::UseReset(name.to_string(), dir) }, window, cx);
     }
 
     /// Uses one of `name`'s GPT resets in the background; the result comes back as a notice, the new count and
