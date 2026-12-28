@@ -485,8 +485,11 @@ impl Pal {
         gpui::black().opacity(if self.dark { 0.55 } else { 0.18 })
     }
 
+    /// A shadow is painted under its whole card too, where a see-through one lets it darken the backdrop: only as
+    /// strong as the card itself.
     pub fn shadow_tile(&self) -> (Hsla, Hsla) {
-        if self.dark { (gpui::black().opacity(0.3), gpui::black().opacity(0.18)) } else { (gpui::black().opacity(0.1), gpui::black().opacity(0.07)) }
+        let (a, b) = if self.dark { (0.3, 0.18) } else { (0.1, 0.07) };
+        (gpui::black().opacity(a * self.term_opacity), gpui::black().opacity(b * self.term_opacity))
     }
 }
 

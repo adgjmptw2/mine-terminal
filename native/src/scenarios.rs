@@ -1795,7 +1795,19 @@ async fn chips_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     wait(cx, 200).await;
     let back = read(cx, ws, |w| w.strip_stage().0).unwrap();
     smoke::check(back == 0, format!("stage after closing {back}"));
-    // The status bar comes with the wide sidebar (status_bar = "expanded") and takes terminal rows.
+    // No status bar unless asked for, whatever the sidebar.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        act(cx, ws, |w, win, cx| w.toggle_sidebar(win, cx));
+        wait(cx, 300).await;
+        seen.push(read(cx, ws, |w| w.status_bar_shown()).unwrap());
+    }
+    smoke::check(seen == [false, false], format!("a status bar at the start {seen:?}"));
+    // It comes with the wide sidebar (status_bar = "expanded") and takes terminal rows.
+    let values = serde_json::Map::from_iter([("status_bar".to_string(), serde_json::Value::from("expanded"))]);
+    let set = nook::config::patch_section(&nook::config::path(), "terminal", &values);
+    smoke::check(set.is_ok(), format!("status_bar not set: {set:?}"));
+    wait(cx, 700).await;
     let wide = read(cx, ws, |w| w.status_bar_shown()).unwrap();
     let rows = e.size().1;
     act(cx, ws, |w, win, cx| w.toggle_sidebar(win, cx));
@@ -1852,8 +1864,8 @@ async fn company(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     let removed = std::fs::remove_file(&file);
     smoke::check(removed.is_ok() && !file.exists(), format!("settings.toml not deleted: {removed:?}"));
     act(cx, ws, |w, win, cx| w.run_command("toggle-status-bar", win, cx));
-    // Written by that save (the default is "expanded"; the toggle saves another value).
-    let saved = |t: &str| t.contains("status_bar = ") && !t.contains("status_bar = \"expanded\"");
+    // Written by that save (the default is "never"; the toggle saves another value).
+    let saved = |t: &str| t.contains("status_bar = ") && !t.contains("status_bar = \"never\"");
     let again = until(cx, 3000, || std::fs::read_to_string(&file).is_ok_and(|t| saved(&t))).await;
     let text = std::fs::read_to_string(&file).unwrap_or_default();
     smoke::check(again && clean(&text), format!("settings.toml written again: {text}"));
@@ -2544,6 +2556,28 @@ async fn pane_look(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
         }
     }
     smoke::check(grids.windows(2).all(|g| g[0] == g[1]), format!("picking a pane changed the grids {grids:?}"));
+    // The terminal background as thin as the slider says: at 0 % a pane's body is the darkened picture itself, not
+    // even its shadow over it.
+    let bare = (0.2126 * 150. + 0.7152 * 110. + 0.0722 * 100.) / 255. * (1. - 0.42);
+    let mut thin = Vec::new();
+    for percent in [0.5, 0.25, 0.] {
+        act(cx, ws, |w, win, cx| w.theme_set(|t| t.terminal_opacity = percent, true, win, cx));
+        wait(cx, 700).await;
+        let Some((w, h, px4)) = cx.background_executor().spawn(async move { nook::instance::capture(hwnd) }).await else { return smoke::check(false, "no picture") };
+        let (scale, view) = cx.update(|win, _| (win.scale_factor(), win.viewport_size())).unwrap();
+        let side = (w as f32 - f32::from(view.width) * scale) / 2.;
+        let Some(b) = read(cx, ws, |w| w.card_box(ids[0])).flatten() else { return smoke::check(false, "a card was not drawn") };
+        let at = |v: Pixels, len: Pixels, part: f32| (f32::from(v) + f32::from(len) * part) * scale;
+        let (x, y) = ((at(b.origin.x, b.size.width, 0.6) + side) as u32, at(b.origin.y, b.size.height, 0.8) as u32);
+        let i = (y.min(h - 1) * w + x.min(w - 1)) as usize * 4;
+        thin.push((0.0722 * px4[i] as f32 + 0.7152 * px4[i + 1] as f32 + 0.2126 * px4[i + 2] as f32) / 255.);
+    }
+    smoke::set("thin", format!("{thin:.3?} of {bare:.3}"));
+    smoke::check(thin.windows(2).all(|t| t[0] + 0.02 < t[1]) && (thin[2] - bare).abs() < 0.015, format!("bodies at 50, 25 and 0 %: {thin:.3?}, the picture {bare:.3}"));
+    let kept = nook::config::load(&nook::config::path(), None).config.theme.terminal_opacity;
+    smoke::check(kept == 0., format!("0 % was not kept: {kept}"));
+    act(cx, ws, |w, win, cx| w.theme_set(|t| t.terminal_opacity = 0.5, true, win, cx));
+    wait(cx, 300).await;
     // The edge of a pane is its own.
     if let Some(b) = read(cx, ws, |w| w.card_box(ids[0])).flatten() {
         click(cx, point(b.origin.x + b.size.width / 2., b.origin.y + px(1.)), MouseButton::Left, 1, false);

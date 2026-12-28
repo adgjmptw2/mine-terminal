@@ -275,7 +275,7 @@ export function cleanTheme(t) {
     term_tone: ["match", "dark", "light"].includes(x.term_tone) ? x.term_tone : d.term_tone,
     material: ["solid", "glass"].includes(x.material) ? x.material : d.material,
     chrome_opacity: num(x.chrome_opacity, 0.25, 1, d.chrome_opacity),
-    terminal_opacity: num(x.terminal_opacity, 0.5, 1, d.terminal_opacity),
+    terminal_opacity: num(x.terminal_opacity, 0, 1, d.terminal_opacity),
     wallpaper: typeof x.wallpaper === "string" && /^wallpaper\.(png|jpe?g|webp)$/.test(x.wallpaper) ? x.wallpaper : "",
     icons: ["character", "logo"].includes(x.icons) ? x.icons : d.icons,
     wallpaper_seed: isHex(x.wallpaper_seed) ? x.wallpaper_seed.toLowerCase() : "",

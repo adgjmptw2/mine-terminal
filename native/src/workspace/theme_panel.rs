@@ -11,7 +11,7 @@ use nook::config::Theme;
 
 /// (key, low, high, step, unit) of each slider; unit "ratio" shows 0-1 as %.
 const SLIDERS: [(&str, f32, f32, f32, &str); 4] =
-    [("chrome_opacity", 0.25, 1., 0.01, "ratio"), ("terminal_opacity", 0.5, 1., 0.01, "ratio"), ("wallpaper_dim", 0., 100., 5., "%"), ("wallpaper_blur", 0., 20., 1., "px")];
+    [("chrome_opacity", 0.25, 1., 0.01, "ratio"), ("terminal_opacity", 0., 1., 0.01, "ratio"), ("wallpaper_dim", 0., 100., 5., "%"), ("wallpaper_blur", 0., 20., 1., "px")];
 
 #[derive(Default)]
 pub(super) struct ThemePanel {

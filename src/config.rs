@@ -50,7 +50,7 @@ impl Default for Terminal {
             copy_on_select: false,
             bell_flash: true,
             start_dir: String::new(),
-            status_bar: "expanded".into(),
+            status_bar: "never".into(),
         }
     }
 }
@@ -85,7 +85,7 @@ pub struct Theme {
     /// How opaque glass panels are, 0.25–1.
     #[serde(deserialize_with = "number")]
     pub chrome_opacity: f32,
-    /// How opaque the terminal background is, 0.5–1.
+    /// How opaque the terminal background is, 0–1.
     #[serde(deserialize_with = "number")]
     pub terminal_opacity: f32,
     /// A picture copied into the data folder ("wallpaper.png" …), or "".
@@ -189,8 +189,8 @@ pub fn validate_theme(t: &mut Theme, warnings: &mut Vec<String>) {
         warnings.push(format!("theme.chrome_opacity는 0.25~1: {} 대신 {}", t.chrome_opacity, d.chrome_opacity));
         t.chrome_opacity = d.chrome_opacity;
     }
-    if !(0.5..=1.0).contains(&t.terminal_opacity) {
-        warnings.push(format!("theme.terminal_opacity는 0.5~1: {} 대신 {}", t.terminal_opacity, d.terminal_opacity));
+    if !(0.0..=1.0).contains(&t.terminal_opacity) {
+        warnings.push(format!("theme.terminal_opacity는 0~1: {} 대신 {}", t.terminal_opacity, d.terminal_opacity));
         t.terminal_opacity = d.terminal_opacity;
     }
     for (name, v, max, def) in [
@@ -816,7 +816,7 @@ pub fn default_file() -> String {
     s += &format!("material = {}\n", toml_str(&th.material));
     s += "# 유리 판 불투명도 (0.25~1)\n";
     s += &format!("chrome_opacity = {}\n", th.chrome_opacity);
-    s += "# 터미널 바탕 불투명도 (0.5~1)\n";
+    s += "# 터미널 바탕 불투명도 (0~1, 0이면 배경 그림이 그대로 비침)\n";
     s += &format!("terminal_opacity = {:.1}\n", th.terminal_opacity);
     s += "# 배경 그림 (테마 창에서 고르거나 랜덤으로 받으면 data 폴더에 복사됨, 비우면 없음)\n";
     s += &format!("wallpaper = {}\n", toml_str(&th.wallpaper));
@@ -1136,7 +1136,7 @@ mod tests {
             assert_eq!(l.config.terminal.status_bar, v);
         }
         let l = parse("[terminal]\nstatus_bar = \"rail\"\n", None);
-        assert_eq!(l.config.terminal.status_bar, "expanded");
+        assert_eq!(l.config.terminal.status_bar, "never");
         assert_eq!(l.warnings.len(), 1, "{:?}", l.warnings);
     }
 

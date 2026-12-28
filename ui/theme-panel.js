@@ -147,7 +147,7 @@ export function themeControlsHtml() {
     `<div class="tp-row"><span>터미널</span>${seg("term_tone", [["match", "앱 따라"], ["dark", "어둡게"], ["light", "밝게"]])}</div>` +
     `<div class="tp-row"><span>재질</span>${seg("material", [["solid", "단색"], ["glass", "유리"]])}</div>` +
     (t.material === "glass" ? `<div class="tp-row"><span>유리 판</span>${slider("chrome_opacity", 0.25, 1)}</div>` : "") +
-    `<div class="tp-row"><span>터미널 바탕</span>${slider("terminal_opacity", 0.5, 1)}</div>` +
+    `<div class="tp-row"><span>터미널 바탕</span>${slider("terminal_opacity", 0, 1)}</div>` +
     `<div class="tp-row"><span>배경 그림</span><div class="tp-buttons"><button data-act="pick">고르기</button>` +
     `<button data-act="random" title="konachan.net에서 그림 하나를 받아 씀"${S.wallpaperFetching ? " disabled" : ""}>${S.wallpaperFetching ? "받는 중…" : "랜덤"}</button>` +
     `<button data-act="desktop">바탕화면</button><button data-act="clear"${t.wallpaper ? "" : " disabled"}>지우기</button></div></div>` +

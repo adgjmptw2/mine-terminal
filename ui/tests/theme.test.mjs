@@ -69,7 +69,7 @@ test("light terminal: every ANSI colour PowerShell uses is readable", () => {
 
 test("bad settings fall back", () => {
   const t = cleanTheme({ mode: "neon", color: "#12", term_tone: 3, material: "metal", chrome_opacity: 9, terminal_opacity: -1, wallpaper: "..\\x.png" });
-  assert.deepEqual(t, { ...DEFAULT_THEME, chrome_opacity: 1, terminal_opacity: 0.5 });
+  assert.deepEqual(t, { ...DEFAULT_THEME, chrome_opacity: 1, terminal_opacity: 0 });
   assert.equal(cleanTheme({ color: "#AbCdEf" }).color, "#AbCdEf");
   assert.equal(cleanTheme({ wallpaper: "wallpaper.jpg" }).wallpaper, "wallpaper.jpg");
 });
