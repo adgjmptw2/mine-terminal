@@ -3,7 +3,8 @@
   A screenshot of mine-native on a hidden desktop (PrintWindow), for checking how it draws without showing a window.
   Run with Windows PowerShell 5.1 (System.Drawing): powershell.exe -File native\scripts\shot.ps1
 #>
-param([string] $Exe = 'D:\nook\native\target\release\mine-native.exe', [string] $Png = 'D:\nook\data\regress-native\shot.png',
+param([string] $Exe = (Join-Path (Split-Path $PSScriptRoot) 'target\release\mine-native.exe'),
+      [string] $Png = (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'data\regress-native\shot.png'),
       [string] $Smoke = 'echo', [int] $ShotAfter = 4)
 . (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'scripts\hidden-desktop.ps1')
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'

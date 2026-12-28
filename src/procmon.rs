@@ -61,6 +61,48 @@ impl Job {
         self.0
     }
 
+    /// Starts `cmd` in the job: held still until it is in, so nothing it starts is left out. `flags`: its creation
+    /// flags. An error, and no program left, when it cannot be put in.
+    pub fn start(&self, cmd: &mut std::process::Command, flags: u32) -> std::io::Result<std::process::Child> {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+        let mut child = cmd.creation_flags(flags | CREATE_SUSPENDED).spawn()?;
+        let mut going = false;
+        unsafe {
+            if AssignProcessToJobObject(self.0, child.as_raw_handle() as _) != 0 {
+                let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if snap != INVALID_HANDLE_VALUE {
+                    let mut t: THREADENTRY32 = std::mem::zeroed();
+                    t.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                    let mut more = Thread32First(snap, &mut t) != 0;
+                    while more {
+                        if t.th32OwnerProcessID == child.id() {
+                            let h = OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID);
+                            if !h.is_null() {
+                                going |= ResumeThread(h) != u32::MAX;
+                                CloseHandle(h);
+                            }
+                        }
+                        more = Thread32Next(snap, &mut t) != 0;
+                    }
+                    CloseHandle(snap);
+                }
+            }
+        }
+        if !going {
+            let e = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        Ok(child)
+    }
+
     /// Ends every process still in the job.
     pub fn terminate(&self) {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;

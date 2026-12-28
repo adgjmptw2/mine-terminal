@@ -222,7 +222,7 @@ impl Workspace {
     /// last changed. Found once (a look at the processes, at most once a second until found: it is written a moment
     /// after the program starts), then read directly. None: not Claude, or no clear word (an older Claude Code, a note
     /// not written yet, a status other than busy / idle).
-    fn claude_note(&mut self, id: PaneId) -> Option<(bool, Option<f64>)> {
+    pub(super) fn claude_note(&mut self, id: PaneId) -> Option<(bool, Option<f64>)> {
         let p = self.panes.get(&id)?;
         if p.agent.as_ref()?.kind != Kind::Claude {
             return None;

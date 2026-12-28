@@ -66,16 +66,26 @@ Rust(`x86_64-pc-windows-gnu`) + [wry](https://github.com/tauri-apps/wry)·[tao](
 
 ## 파이프라인 패널
 
-- 오른쪽 패널(탭 줄의 세 점 단추, 팔레트 "파이프라인", 단축키는 비어 있음 — 설정에서 지정): dev-pipeline의 작업별 대화.
-  Jev 깊이 정하기 → Claude의 브리프 → Neon 계획 → Astra·Carbon 검수 → Jev 다음 단계를 말풍선으로, 토큰·걸린 시간과 함께.
-  브리프·답은 펼칠 때만 읽음(256KB까지, 마크다운).
-- 에이전트에게 아무것도 묻지 않음(토큰 0). `D:\ERCraft-work\dev-pipeline\events.jsonl`(또는 `NOOK_PIPELINE_EVENTS`)을
-  패널이 열려 있을 때만 1초마다 크기를 보고 늘어난 줄만 읽음. 닫으면 읽기도 멈춤. 기록 파일이 이름을 댄 파일만 열 수 있음.
-- 기록은 jev.py·astra.py·agy-review.ps1이 한 줄씩 남김(`task_id`로 작업을 묶음, 없으면 같은 저장소의 최근 작업에 붙임).
-  사이드 채팅과는 한 번에 하나만 열림.
+- 오른쪽 패널(탭 줄의 세 점 단추, 팔레트 "파이프라인", 단축키는 비어 있음 — 설정에서 지정): mine 탭의 Claude Code가 하는
+  일을 Claude·ChatGPT·Gemini가 단톡방처럼 이야기함. Claude Code 세션 하나가 방 하나. 사이드 채팅과는 한 번에 하나만 열림.
+- **OpenCode가 연결됐을 때만 이야기함.** 따로 깔 스크립트는 없음. 연결하기: `winget install Anomaly.OpenCode`, 그다음
+  `opencode auth login`, 패널에서 "다시 확인". 연결 전에는 할 일을 알려 주는 카드만 보이고 아무것도 기록하지 않음.
+- 하는 법: 패널이 열려 있는 동안만 그 Claude Code의 세션 기록(`~\.claude\projects`)에서 새로 늘어난 줄을 보고(1초마다 크기만
+  확인), 부탁받은 때·다른 AI에게 맡긴 일(`codex exec`, `agy -p`, `gemini -p`)이 끝난 때·차례가 끝난 때 OpenCode에 대사를
+  물음. 긴 일은 4분마다 한 번. 1시간에 60번, mine을 한 번 켠 동안 400번까지. 패널을 닫으면 읽기도 묻기도 멈춤.
+- **OpenCode로 가는 것**: 부탁한 말의 앞부분(160자), Claude가 마지막에 한 말의 앞부분, 고친 파일 이름, 누가 무엇을 맡아 얼마나
+  걸렸는지, 방의 직전 대사. 코드·명령·파일 내용은 보내지 않고, 비밀번호·키·메일·전화번호로 보이는 것과 사용자 폴더 이름은
+  가림(모양을 보고 가리는 것이라 완벽하지는 않음). 무료 모델은 보낸 글을 학습에 쓸 수 있으니 민감한 일에는 끄기를 권함.
+- OpenCode는 도구를 모두 막은 에이전트로 빈 폴더(`data\pipeline\opencode`)에서 돎. 그래도 도구를 쓰려 하면 그 답을 버리고 멈춤.
+- 설정 › 오케스트레이션 › 단톡방: 켜고 끄기(`progress_chat`), 대사 모델(`chat_model`, 비우면 작은 DeepSeek 모델을 알아서 고름.
+  그런 모델이 없으면 고르지 않고 물어봄).
+- 대사는 AI들이 직접 한 말이 아니라 OpenCode가 실제로 한 일을 보고 지은 것. 방 맨 위에 그렇게 적혀 있음.
+- 기록은 `data\pipeline\events.jsonl`. 다른 곳에 두려면 환경 변수 `NOOK_PIPELINE_EVENTS`에 파일 경로. 직접 만든 스크립트가 같은
+  파일에 `task_id`(와 `session`)를 붙여 한 줄씩 남겨도 방이 됨. 스크립트가 쓰는 세션의 방에는 mine이 끼어들지 않음.
+  브리프·답 파일은 기록이 이름을 댄 것만, 펼칠 때만 읽음(256KB까지, 마크다운).
 - 방은 인스타 DM처럼: 에이전트 말풍선은 왼쪽(같은 사람 연속은 붙임, 이름은 첫 줄 위·그림은 끝 줄 옆), 내 말은 오른쪽,
   Jev 결정은 가운데 작은 글, 10분 넘게 떨어지면 시각 줄. 색은 테마 변수만, 움직이는 것 없음.
-- **방에서 보내기**: mine 탭의 Claude Code가 `jev.py start`를 부른 작업이면(시작 줄에 `pane`·`mine_run`·`claude_pid`)
+- **방에서 보내기**: mine 탭에서 돌고 있는 Claude Code의 방이면(시작 줄에 `pane`·`mine_run`·`claude_pid`)
   아래 입력칸으로 보낸 말이 그 탭의 Claude Code 입력창에 `(단톡방) …`으로 붙여 넣어지고 Enter까지 쳐짐(여기서 친 것과
   같음). 그 Claude(claude.exe, 그 pid)가 그 탭에서 앞에서 돌고 있고, 그 탭에서 뒤에 시작한 작업이 없을 때만 — 아니면
   아무것도 안 치고 이유를 보여 줌. 보낸 말은 `actor: "user"` 줄로 events.jsonl에(스크립트와 같은 뮤텍스).
@@ -213,6 +223,7 @@ node --test ui/tests/*.mjs     # 페이지 (화면 없는 부분)
 | `statusbar` | 상태줄 설정·팔레트 전환, ⚠가 고리로 옮김 | `ANTHROPIC_API_KEY=<아무 값>` |
 | `chat` | 사이드 채팅: 답·권한·질문 카드·중지·이어 하기, Codex, 비밀 질문 | `NOOK_CHAT_CMD_CLAUDE=node tests\fixtures\fake-claude-chat.mjs`, `NOOK_CHAT_CMD_CODEX=node tests\fixtures\fake-codex-chat.mjs` |
 | `pipeline` | 파이프라인 패널(단톡방): 작업 목록·안 읽음 점·말풍선·입력 중 표시·브리프 읽기·채팅과 번갈아·닫으면 읽기 멈춤 | `NOOK_PIPELINE_EVENTS=<tests\fixtures\pipeline\events.template.jsonl의 {DIR}를 그 폴더로, {NOW}를 지금 시각(yyyy-MM-dd HH:mm:ss)으로 바꾼 파일>` |
+| `talk`(mine-native) | 단톡방이 스크립트 없이 이야기함: 연결 전·후, 가려서 보내기, 셋의 대사, 실패하면 쉼, 닫으면 멈춤 | `native\scripts\regress.ps1 -Only talk`(가짜 Claude와 `tests\fixtures\fake-opencode.mjs`) |
 | `idle3` | 탭 3개로 쉬기(끝나지 않음) | `scripts\measure.ps1`용 |
 
 시험 실행은 사용량(`NOOK_SMOKE_USAGE=1`)과 초기화권(`NOOK_SMOKE_RESETS=1`)을 켤 때만 읽음. 창 없이 확인하는

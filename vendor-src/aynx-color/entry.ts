@@ -1,4 +1,4 @@
-// What nook takes from Aynx's colour code (lzyxion/aynx, MIT; D:\nook\data\ref\aynx at 3dfa443), bundled with
+// What nook takes from Aynx's colour code (lzyxion/aynx, MIT; at 3dfa443), bundled with
 // @material/material-color-utilities (Apache-2.0) into ui/vendor/aynx-color.mjs by scripts/sync-aynx-color.mjs.
 export {
   APP_COLOR_FAMILIES, appColorPalette, customPalette, defaultAppPalette, m3Tokens, m3Chrome, defaultM3Tokens,

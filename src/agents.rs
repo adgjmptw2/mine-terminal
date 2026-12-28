@@ -71,6 +71,12 @@ impl Kind {
                     v.push(npm);
                 }
                 v.extend(env("USERPROFILE").map(|p| p.join(".opencode").join("bin")));
+                // winget's: its links, and the package's own folder (put on PATH only for programs started later:
+                // a mine open since before the install still finds it).
+                if let Some(w) = env("LOCALAPPDATA").map(|p| p.join("Microsoft").join("WinGet")) {
+                    v.push(w.join("Links"));
+                    v.extend(std::fs::read_dir(w.join("Packages")).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().contains(".OpenCode_")).map(|e| e.path()));
+                }
             }
             Kind::Shell => {}
         }

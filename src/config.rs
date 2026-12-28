@@ -380,7 +380,8 @@ pub fn patch_section(
 }
 
 /// Who plans, codes and reviews in the dev pipeline, and how hard (Settings → 오케스트레이션, user 12/13). mine only
-/// stores it; the pipeline scripts read this section (`D:\ERCraft-work\dev-pipeline\orchestration.py`, same rules).
+/// stores it for the user's own scripts and hooks (they find this file by `MINE_SETTINGS`), but for the group chat's
+/// two: `progress_chat` and `chat_model` are mine-native's own (its `talk`).
 /// The defaults are the flow as it ran before, with the user's "no Carbon, review with Astra 6.3 only" (review is
 /// Astra, not Jev's pick; "auto" is a choice). Read leniently, value by value (`orchestration_from`): a wrong type in
 /// this section must not cost the rest of the file (Astra 12/13).
@@ -404,8 +405,10 @@ pub struct Orchestration {
     pub astra_effort: String,
     /// 1-3; the other safety rules stay as they are.
     pub max_fix_rounds: u32,
-    /// Claude's progress lines in the group chat.
+    /// The AIs talk in the group chat while they work (when OpenCode is connected).
     pub progress_chat: bool,
+    /// The OpenCode model that writes their lines ("provider/model"); "": mine picks a small one.
+    pub chat_model: String,
 }
 
 impl Default for Orchestration {
@@ -421,6 +424,7 @@ impl Default for Orchestration {
             astra_effort: "high".into(),
             max_fix_rounds: 2,
             progress_chat: true,
+            chat_model: String::new(),
         }
     }
 }
@@ -434,8 +438,18 @@ const ORCH_CHOICES: [(&str, &[&str]); 6] = [
     ("astra_effort", &["high", "xhigh"]),
 ];
 
+/// An OpenCode model's name as the group chat may use it (it goes on a command line): "" or "provider/model", ASCII
+/// letters, digits and . _ : / # - only, 100 at most.
+pub fn chat_model_ok(m: &str) -> bool {
+    m.is_empty()
+        || (m.len() <= 100
+            && m.split_once('/').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+            && m.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && m.chars().all(|c| c.is_ascii_alphanumeric() || "._:/#-".contains(c)))
+}
+
 /// A model name the pipeline may pass on: no control characters, then trimmed, 1-64 of A-Z a-z 0-9 . _ : -
-/// (dev-pipeline/orchestration.py applies the same rule).
+/// (scripts that read it apply the same rule).
 fn astra_model_ok(m: &str) -> Option<String> {
     if m.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
         return None;
@@ -451,6 +465,7 @@ fn check_orchestration_value(key: &str, v: &serde_json::Value) -> Result<(), Str
         "allow_carbon" | "progress_chat" => v.is_boolean(),
         "max_fix_rounds" => v.as_i64().is_some_and(|n| (1..=3).contains(&n)),
         "astra_model" => v.as_str().and_then(astra_model_ok).is_some(),
+        "chat_model" => v.as_str().is_some_and(chat_model_ok),
         k => match ORCH_CHOICES.iter().find(|(n, _)| *n == k) {
             Some((_, choices)) => v.as_str().is_some_and(|s| choices.contains(&s)),
             None => return Err(format!("모르는 설정: orchestration.{key}")),
@@ -495,6 +510,7 @@ fn orchestration_from(t: Option<&toml::Value>, warnings: &mut Vec<String>) -> Or
                     "code_effort" => o.code_effort = s.clone(),
                     "review" => o.review = s.clone(),
                     "astra_model" => o.astra_model = s.clone(),
+                    "chat_model" => o.chat_model = s.trim().to_string(),
                     "astra_effort" => o.astra_effort = s.clone(),
                     _ => {}
                 }
@@ -531,6 +547,10 @@ pub fn validate_orchestration(o: &mut Orchestration, warnings: &mut Vec<String>)
             warnings.push("orchestration.astra_model: 영문·숫자·._:- 64자까지".into());
             o.astra_model = d.astra_model;
         }
+    }
+    if !chat_model_ok(&o.chat_model) {
+        warnings.push("orchestration.chat_model: \"\"이거나 \"제공자/모델\"".into());
+        o.chat_model = d.chat_model;
     }
     if !(1..=3).contains(&o.max_fix_rounds) {
         warnings.push("orchestration.max_fix_rounds: 1~3".into());
@@ -827,8 +847,10 @@ pub fn default_file() -> String {
     s += "# 검수: \"auto\", \"astra\", \"astra+neon\", \"neon\" / 자동일 때 사소한 건 Carbon에 맡길지\n";
     s += &format!("review = {}\nallow_carbon = {}\n", toml_str(&o.review), o.allow_carbon);
     s += &format!("astra_model = {}\nastra_effort = {}\n", toml_str(&o.astra_model), toml_str(&o.astra_effort));
-    s += "# 고치기 최대 횟수 (1~3) / 단톡방 진행 알림\n";
+    s += "# 고치기 최대 횟수 (1~3) / 단톡방에서 AI들이 이야기할지 (OpenCode가 연결됐을 때만)\n";
     s += &format!("max_fix_rounds = {}\nprogress_chat = {}\n", o.max_fix_rounds, o.progress_chat);
+    s += "# 그 말을 쓸 OpenCode 모델: \"\"이면 알아서 고름, 아니면 `opencode models`에 나온 이름\n";
+    s += &format!("chat_model = {}\n", toml_str(&o.chat_model));
     s
 }
 

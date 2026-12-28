@@ -6,7 +6,7 @@
   & scripts\regress.ps1                              # all, debug build
   & scripts\regress.ps1 -Exe app\mine.exe -Only tabs,ui
 #>
-param([string] $Exe = 'D:\nook\target\debug\mine.exe', [string[]] $Only)
+param([string] $Exe = (Join-Path (Split-Path $PSScriptRoot) 'target\debug\mine.exe'), [string[]] $Only)
 # -Only a,b through `pwsh -File` arrives as one string: split it.
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $root = Split-Path $PSScriptRoot

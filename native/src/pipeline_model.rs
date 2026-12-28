@@ -28,6 +28,8 @@ pub const ACTORS: &[(&str, &str, &str)] = &[
     ("sol", "Sol", "codex"),
     ("claude", "Claude", "claude"),
     ("deepseek", "DeepSeek", "opencode"),
+    ("chatgpt", "ChatGPT", "codex"),
+    ("gemini", "Gemini", "agy"),
     // The user, writing in a room (12/13): on the right, no picture.
     ("user", "나", ""),
 ];
@@ -40,6 +42,7 @@ fn kind_label(k: &str) -> Option<&'static str> {
         "recheck" => "재확인",
         "next" => "다음 단계",
         "scout" => "정찰",
+        "help" => "도움",
         _ => return None,
     })
 }
@@ -47,7 +50,7 @@ fn kind_label(k: &str) -> Option<&'static str> {
 /// Lines that move a task along; "say", "gist" and a scout's lookup are talk about it.
 const LIFECYCLE: [&str; 5] = ["start", "plan", "review", "recheck", "next"];
 /// Kinds that come as a begin line and an end line sharing a step_id.
-const STEP: [&str; 4] = ["plan", "review", "recheck", "scout"];
+const STEP: [&str; 5] = ["plan", "review", "recheck", "scout", "help"];
 
 fn by_label(by: &str) -> Option<&'static str> {
     match by {
@@ -648,6 +651,16 @@ fn jev_say(e: &Value) -> Msg {
     m
 }
 
+/// A line mine wrote itself (`talk`): no Jev decided it.
+fn own(e: &Value) -> bool {
+    s(e, "src") == "mine"
+}
+
+/// Whether mine itself keeps this room going (its words come from OpenCode).
+pub fn talks(task: &Task) -> bool {
+    task.events.iter().any(|e| own(e))
+}
+
 #[derive(Default)]
 struct StepLines<'a> {
     begin: Option<&'a Value>,
@@ -683,9 +696,13 @@ pub fn messages(task: &Task) -> Vec<Msg> {
             if !said.is_empty() {
                 out.push(Msg::new("claude", said, s(e, "t")));
             }
-            out.push(jev_say(e));
+            if !own(e) {
+                out.push(jev_say(e));
+            }
         } else if kind == "next" {
-            out.push(jev_say(e));
+            if !own(e) {
+                out.push(jev_say(e));
+            }
         } else if kind == "say" && s(e, "actor") == "user" {
             let mut text = own_lines(s(e, "say"));
             while text.last().is_some_and(String::is_empty) {

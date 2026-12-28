@@ -8,7 +8,7 @@
   by Microsoft, and copies the x64 files into -Dest.
 
 .EXAMPLE
-  & scripts\get-conpty.ps1 -Dest D:\nook\app
+  & scripts\get-conpty.ps1 -Dest app
 #>
 param(
   [Parameter(Mandatory)] [string] $Dest,

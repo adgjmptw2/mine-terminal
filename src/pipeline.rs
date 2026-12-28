@@ -1,8 +1,8 @@
-//! The pipeline panel's reader. The user's dev pipeline (Jev, Neon, Claude, Astra/Carbon) appends one JSON line per
-//! step to `events.jsonl` (D:\ERCraft-work\dev-pipeline, or `NOOK_PIPELINE_EVENTS`). While the panel is open nook
-//! reads it: the last 2 MB at first, then what was appended, checked once a second (one metadata call). The lines go
-//! to the page as they are. The page asks for a brief or an answer by path: only paths the file itself names are
-//! read, at most 256 KB. Nothing runs while the panel is closed.
+//! The pipeline panel's reader. One JSON line per step is appended to `events.jsonl` in mine's data folder (or the
+//! file `NOOK_PIPELINE_EVENTS` names), by mine-native itself (its `talk`) or by the user's own scripts. While the
+//! panel is open nook reads it: the last 2 MB at first, then what was appended, checked once a second (one metadata
+//! call). The lines go to the page as they are. The page asks for a brief or an answer by path: only paths the file
+//! itself names are read, at most 256 KB. Nothing runs while the panel is closed.
 //!
 //! The one thing written: what the user says in a room (12/13, "내가 메시지를 보내면 여기에 보낸 거랑 같은 효과"). It is
 //! typed into the pane where that task's Claude Code runs (the pane `jev.py start` recorded from MINE_PANE/MINE_RUN)
@@ -18,15 +18,20 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-const DEFAULT: &str = r"D:\ERCraft-work\dev-pipeline\events.jsonl";
-const FIRST_TAIL: u64 = 2 * 1024 * 1024;
+pub const FIRST_TAIL: u64 = 2 * 1024 * 1024;
 pub const MAX_FILE: u64 = 256 * 1024;
 const EVERY: Duration = Duration::from_secs(1);
 /// How many of the last bytes read are kept to notice a rewritten file.
 const SIG: usize = 64;
 
+/// `NOOK_PIPELINE_EVENTS`, else `<data>\pipeline\events.jsonl`: nothing to set up on anyone's PC.
 pub fn events_path() -> PathBuf {
-    crate::paths::env("NOOK_PIPELINE_EVENTS").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT))
+    crate::paths::env("NOOK_PIPELINE_EVENTS").map(PathBuf::from).unwrap_or_else(|| own_dir().join("events.jsonl"))
+}
+
+/// mine's own folder for the panel.
+pub fn own_dir() -> PathBuf {
+    crate::paths::data_dir().join("pipeline")
 }
 
 /// One spelling per file: backslashes, no trailing one, lower case (Windows paths ignore case).
@@ -46,7 +51,7 @@ fn named(line: &str) -> Vec<(String, String)> {
 /// Where reading has got to: the byte offset of the next unread byte, a line not finished yet, the last bytes read
 /// (they end at `offset`) and the file's time when they were read: a rewrite changes them.
 #[derive(Default)]
-struct Tail {
+pub struct Tail {
     offset: u64,
     carry: Vec<u8>,
     sig: Vec<u8>,
@@ -67,7 +72,7 @@ fn read_range(path: &Path, from: u64, to: u64) -> Option<Vec<u8>> {
 
 /// What changed since the last look: (reset: the page drops what it had, new complete lines, the file is missing).
 /// None when nothing changed. The first look reads the last `first` bytes.
-fn look(path: &Path, t: &mut Tail, first: u64) -> Option<(bool, Vec<String>, bool)> {
+pub fn look(path: &Path, t: &mut Tail, first: u64) -> Option<(bool, Vec<String>, bool)> {
     let Ok(meta) = std::fs::metadata(path) else {
         let first = !t.missing || !t.started;
         *t = Tail { started: true, missing: true, ..Tail::default() };
@@ -349,6 +354,9 @@ pub fn append(path: &Path, e: &Value) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
     let name: Vec<u16> = MUTEX.encode_utf16().chain([0]).collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         // As events.py: past 5 s it writes anyway (a stuck script must not lose the user's line).

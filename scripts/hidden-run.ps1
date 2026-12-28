@@ -4,7 +4,7 @@
   screen. Prints the exit code.
 
 .EXAMPLE
-  & scripts\hidden-run.ps1 -Exe target\debug\mine.exe -ArgLine '--smoke=drift --smoke-out=D:\nook\data\smoke\drift.json' -TimeoutSec 120 -Env @{ NOOK_HOME = 'D:\nook\data\smoke' }
+  & scripts\hidden-run.ps1 -Exe target\debug\mine.exe -ArgLine '--smoke=drift --smoke-out=C:\mine\data\smoke\drift.json' -TimeoutSec 120 -Env @{ NOOK_HOME = 'C:\mine\data\smoke' }
 #>
 param(
   [Parameter(Mandatory)] [string] $Exe,

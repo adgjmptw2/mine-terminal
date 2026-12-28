@@ -24,6 +24,8 @@ enum Field {
     Font,
     Start,
     Astra,
+    /// The model that writes the group chat (orchestration).
+    Chat,
 }
 
 pub(super) struct SettingsWin {
@@ -33,6 +35,7 @@ pub(super) struct SettingsWin {
     font: Entity<TextInput>,
     start: Entity<TextInput>,
     astra: Entity<TextInput>,
+    chat: Entity<TextInput>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     /// Fields typed in since they last showed what settings say: only these are saved (an untouched field never
@@ -64,8 +67,9 @@ impl Workspace {
         let font = cx.new(|cx| TextInput::new(&t.font_family, "", window, cx));
         let start = cx.new(|cx| TextInput::new(&t.start_dir, "사용자 폴더", window, cx));
         let astra = cx.new(|cx| TextInput::new(&self.config.orchestration.astra_model, "", window, cx));
+        let chat = cx.new(|cx| TextInput::new(&self.config.orchestration.chat_model, "알아서 고름", window, cx));
         let mut subs = Vec::new();
-        for (input, field) in [(&font, Field::Font), (&start, Field::Start), (&astra, Field::Astra)] {
+        for (input, field) in [(&font, Field::Font), (&start, Field::Start), (&astra, Field::Astra), (&chat, Field::Chat)] {
             subs.push(cx.subscribe_in(input, window, move |ws, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Submit { .. } => {
                     ws.commit_field(field, window, cx);
@@ -93,7 +97,7 @@ impl Workspace {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let section = section.unwrap_or(self.settings_last);
-        self.settings_win = Some(SettingsWin { section, capture: None, font, start, astra, focus, scroll: ScrollHandle::new(), dirty: Vec::new(), _subs: subs });
+        self.settings_win = Some(SettingsWin { section, capture: None, font, start, astra, chat, focus, scroll: ScrollHandle::new(), dirty: Vec::new(), _subs: subs });
         cx.notify();
     }
 
@@ -126,6 +130,7 @@ impl Workspace {
             Field::Font => s.font.clone(),
             Field::Start => s.start.clone(),
             Field::Astra => s.astra.clone(),
+            Field::Chat => s.chat.clone(),
         })
     }
 
@@ -134,12 +139,13 @@ impl Workspace {
             Field::Font => self.config.terminal.font_family.clone(),
             Field::Start => self.config.terminal.start_dir.clone(),
             Field::Astra => self.config.orchestration.astra_model.clone(),
+            Field::Chat => self.config.orchestration.chat_model.clone(),
         }
     }
 
     /// Every field typed in, saved (closing, another control pressed).
     fn commit_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for f in [Field::Font, Field::Start, Field::Astra] {
+        for f in [Field::Font, Field::Start, Field::Astra, Field::Chat] {
             self.commit_field(f, window, cx);
         }
     }
@@ -161,6 +167,7 @@ impl Workspace {
             Field::Font => self.save_settings_values("terminal", &[("font_family", Value::from(text))], window, cx),
             Field::Start => self.save_settings_values("terminal", &[("start_dir", Value::from(text))], window, cx),
             Field::Astra => self.save_settings_values("orchestration", &[("astra_model", Value::from(text))], window, cx),
+            Field::Chat => self.save_settings_values("orchestration", &[("chat_model", Value::from(text))], window, cx),
         };
         if !saved {
             self.revert_field(f, cx);
@@ -179,12 +186,12 @@ impl Workspace {
 
     /// The settings field the keyboard is in, if any (a shell ending behind the window must not take it away).
     pub(super) fn settings_field_focus(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
-        [Field::Font, Field::Start, Field::Astra].iter().filter_map(|f| self.field_input(*f)).map(|i| i.read(cx).focus_handle().clone()).find(|h| h.is_focused(window))
+        [Field::Font, Field::Start, Field::Astra, Field::Chat].iter().filter_map(|f| self.field_input(*f)).map(|i| i.read(cx).focus_handle().clone()).find(|h| h.is_focused(window))
     }
 
     /// Fields not typed in show what settings say (after a save here, or an edit of the file).
     pub(super) fn settings_fields_refresh(&mut self, _window: &Window, cx: &mut Context<Self>) {
-        for f in [Field::Font, Field::Start, Field::Astra] {
+        for f in [Field::Font, Field::Start, Field::Astra, Field::Chat] {
             let Some(input) = self.field_input(f) else { return };
             if !self.settings_win.as_ref().is_some_and(|s| s.dirty.contains(&f)) {
                 let saved = self.field_saved(f);
@@ -197,7 +204,7 @@ impl Workspace {
 
     /// Writes `values` into [`section`] of settings.toml and reads the file back (the window shows what is in force);
     /// false when the file refused it.
-    fn save_settings_values(&mut self, section: &str, values: &[(&str, Value)], window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn save_settings_values(&mut self, section: &str, values: &[(&str, Value)], window: &mut Window, cx: &mut Context<Self>) -> bool {
         let map: serde_json::Map<String, Value> = values.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
         cx.notify();
         match nook::config::patch_section(&nook::config::path(), section, &map) {
@@ -239,7 +246,7 @@ impl Workspace {
             return true;
         }
         // A text field has the keys (its Esc puts the value back; Enter saves).
-        let in_field = [Field::Font, Field::Start, Field::Astra].iter().any(|f| self.field_input(*f).is_some_and(|i| i.read(cx).focus_handle().is_focused(window)));
+        let in_field = [Field::Font, Field::Start, Field::Astra, Field::Chat].iter().any(|f| self.field_input(*f).is_some_and(|i| i.read(cx).focus_handle().is_focused(window)));
         if in_field {
             return false;
         }
@@ -781,7 +788,7 @@ impl Workspace {
 
     fn section_orchestration(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let o = self.config.orchestration.clone();
-        let Some(astra) = self.settings_win.as_ref().map(|s| s.astra.clone()) else { return vec![] };
+        let Some((astra, chat)) = self.settings_win.as_ref().map(|s| (s.astra.clone(), s.chat.clone())) else { return vec![] };
         let depth: &[(&str, &str)] = &[("auto", "자동"), ("high", "high"), ("xhigh", "xhigh")];
         let rounds = |d: i64| move |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
             let v = (ws.config.orchestration.max_fix_rounds as i64 + d).clamp(1, 3);
@@ -813,10 +820,14 @@ impl Workspace {
                 ],
             ),
             self.settings_card(
-                Some("반복·알림"),
+                Some("반복"),
+                vec![srow("고치기 최대 횟수", None, vec![self.stepper("o-rounds", o.max_fix_rounds.to_string(), rounds(-1), rounds(1), cx)])],
+            ),
+            self.settings_card(
+                Some("단톡방"),
                 vec![
-                    srow("고치기 최대 횟수", None, vec![self.stepper("o-rounds", o.max_fix_rounds.to_string(), rounds(-1), rounds(1), cx)]),
-                    srow("단톡방 진행 알림", None, vec![self.sswitch("orchestration", "progress_chat", o.progress_chat, cx)]),
+                    srow("AI들의 대화", Some("OpenCode가 연결됐을 때만".into()), vec![self.sswitch("orchestration", "progress_chat", o.progress_chat, cx)]),
+                    srow("대사 모델", None, vec![field(chat)]),
                 ],
             ),
         ]

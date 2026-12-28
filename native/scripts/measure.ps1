@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
   mine-native's private working set (Task Manager's "Memory") with one idle pwsh tab, and its idle CPU, on a hidden
-  desktop. Uses mine's privws reader (cargo build --release --example privws in D:\nook).
+  desktop. Uses mine's privws reader (cargo build --release --example privws in the repository).
   -Smoke pipeline-idle-typing / pipeline-idle-still: the same with the pipeline panel open on a room (someone typing or
   not), reading a copy of the test log.
 #>
-param([string] $Exe = 'D:\nook\native\target\release\mine-native.exe', [int] $Runs = 2, [int] $IdleSec = 20, [string] $Smoke = '')
+param([string] $Exe = (Join-Path (Split-Path $PSScriptRoot) 'target\release\mine-native.exe'), [int] $Runs = 2, [int] $IdleSec = 20, [string] $Smoke = '')
 $root = Split-Path (Split-Path $PSScriptRoot)
 . (Join-Path $root 'scripts\hidden-desktop.ps1')
 $privws = Join-Path $root 'target\release\examples\privws.exe'

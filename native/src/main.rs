@@ -33,6 +33,8 @@ mod resets_model;
 mod scenarios;
 mod search;
 mod smoke;
+mod talk;
+mod talk_model;
 mod term_engine;
 mod terminal_view;
 mod text;

@@ -7,7 +7,7 @@
   Downloads the pinned file once into vendor-bin\, checks its SHA-256, and copies it and the license into -Dest\assets.
 
 .EXAMPLE
-  & scripts\get-assets.ps1 -Dest D:\nook\app
+  & scripts\get-assets.ps1 -Dest app
 #>
 param(
   [Parameter(Mandatory)] [string] $Dest,

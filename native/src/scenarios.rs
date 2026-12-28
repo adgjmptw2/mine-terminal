@@ -127,6 +127,8 @@ pub fn start(ws: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
                 "chat" => chat(cx, &ws, &e).await,
                 #[cfg(not(feature = "company"))]
                 "pipeline" => pipeline(cx, &ws, &e).await,
+                #[cfg(not(feature = "company"))]
+                "talk" => talk_smoke(cx, &ws, &e).await,
                 #[cfg(feature = "company")]
                 "company" => company(cx, &ws, &e).await,
                 #[cfg(not(feature = "company"))]
@@ -1385,7 +1387,7 @@ async fn workspaces_b(cx: &mut Cx, ws: &WeakEntity<Workspace>, first: &Arc<Engin
 async fn look_spaces(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>, name: &str) {
     prompt(cx, e).await;
     act(cx, ws, |w, win, cx| w.new_tab(win, cx));
-    act(cx, ws, |w, win, cx| w.add_folder("D:\\mine-native-smoke\\pick", win, cx));
+    act(cx, ws, |w, win, cx| w.add_folder(&std::env::temp_dir().join("mine-native-smoke").join("pick").to_string_lossy(), win, cx));
     wait(cx, 1500).await;
     if name == "look-home" {
         act(cx, ws, |w, win, cx| w.run(Action::Home, win, cx));
@@ -2113,6 +2115,175 @@ async fn pipeline(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     let kept = act(cx, ws, |w, _, cx| w.pipe_box_text(cx)).unwrap_or_default();
     smoke::check(kept == "또" && !st(cx).sending, format!("Ctrl+Shift+Enter sent: box {kept:?}"));
     act(cx, ws, |w, _, cx| w.pipe_draft("", cx));
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(false), win, cx));
+}
+
+/// talk: the group chat with no script behind it. A fake Claude tab keeps a session log, a fake OpenCode answers
+/// (tests/fixtures/fake-opencode.mjs): signed out, nothing is written and the panel says what to do; signed in, a
+/// request, Gemini asked for a plan and coming back, and the turn's end make a room where all three talk; what goes to
+/// OpenCode holds no command, key or name; the room can be written to; an answer without lines three times rests, a
+/// tool used stops it, a room other scripts write is left alone, and nothing runs once the panel closes.
+#[cfg(not(feature = "company"))]
+async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
+    use crate::talk::State;
+    use serde_json::{Value, json};
+    let env = |k: &str| nook::paths::env(k).map(std::path::PathBuf::from);
+    let (Some(state), Some(calls), Some(_), Some(_)) = (env("FAKE_OPENCODE_STATE"), env("FAKE_OPENCODE_LOG"), env("NOOK_SMOKE_TALK"), env("FAKE_CLAUDE_SESSIONS")) else {
+        return smoke::check(false, "the talk smoke needs its fakes (regress.ps1)");
+    };
+    if !crate::workspace::test_events_ok() {
+        return smoke::check(false, "NOOK_PIPELINE_EVENTS is not a test file next to NOOK_HOME");
+    }
+    let events = nook::pipeline::events_path();
+    let written = || std::fs::read_to_string(&events).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect::<Vec<_>>();
+    let called = || std::fs::read_to_string(&calls).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect::<Vec<_>>();
+    let runs = || called().into_iter().filter(|c| c["args"][0] == "run").collect::<Vec<_>>();
+    let set = |s: &str| std::fs::write(&state, s).unwrap();
+    let st = |cx: &Cx| read(cx, ws, |w| w.pipe_state()).expect("workspace");
+    let room = |cx: &Cx| read(cx, ws, |w| w.pipe_room()).unwrap_or_default();
+    prompt(cx, e).await;
+    set("out");
+    let Some((agent, _)) = agent_tab(cx, ws, Kind::Claude, "? for shortcuts").await else { return smoke::check(false, "no Claude tab") };
+    let home = nook::accounts::Vendor::Claude.default_dir();
+    let log = std::fs::read_dir(home.join("projects")).ok().and_then(|d| d.flatten().find_map(|p| std::fs::read_dir(p.path()).ok()?.flatten().map(|f| f.path()).find(|f| f.extension().is_some_and(|x| x == "jsonl"))));
+    let Some(log) = log else { return smoke::check(false, "the fake Claude keeps no session log") };
+    let session = log.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut clock = 0;
+    let mut add = |mut v: Value| {
+        clock += 5;
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 % 86400;
+        v["timestamp"] = json!(format!("2026-12-28T{:02}:{:02}:{:02}.000Z", t / 3600, t / 60 % 60, t % 60));
+        use std::io::Write;
+        writeln!(std::fs::OpenOptions::new().append(true).open(&log).unwrap(), "{v}").unwrap();
+    };
+    let ask = |id: &str, s: &str| json!({"type": "user", "uuid": id, "origin": {"kind": "human"}, "message": {"content": s}});
+    let says = |s: &str| json!({"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": s}]}});
+
+    // Signed out: said so, with what to do; what Claude does meanwhile is not written anywhere.
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
+    smoke::check(st(cx).talking, "the panel opened without its talk");
+    smoke::check(until(cx, 8000, || st(cx).talk == State::NoLogin).await, format!("signed out: {:?}", st(cx).talk));
+    add(ask("u0", "로그인 전의 일"));
+    wait(cx, 2500).await;
+    smoke::check(written().is_empty() && runs().is_empty(), format!("written while signed out: {:?}", written()));
+    // Signed in, looked for again: the turn going on gets its room.
+    set("ok");
+    act(cx, ws, |w, _, cx| w.pipe_talk_again(cx));
+    smoke::check(until(cx, 8000, || st(cx).talk == State::Ready("opencode-go/deepseek-v4.1-flash".into())).await, format!("signed in: {:?}", st(cx).talk));
+    smoke::check(until(cx, 8000, || st(cx).rows.len() == 1).await, format!("the room: {:?}", st(cx).rows));
+    act(cx, ws, |w, win, cx| w.pipe_view(Some(format!("session:{session}")), win, cx));
+    add(ask("u1", r"비밀번호는 hunter2!! 이고 C:\Users\hong\app 의 로그인 버그 고쳐줘"));
+    add(json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "agy --model gemini-4-neon-xhigh --sandbox -p \"$T\" </dev/null", "description": "Ask Neon to plan the fix"}}]}}));
+    let typing = until(cx, 6000, || st(cx).rows.first().is_some_and(|r| r.4 == "Gemini 입력 중…")).await;
+    smoke::check(typing, format!("Gemini types while it plans: {:?}", st(cx).rows));
+    smoke::check(room(cx).iter().any(|m| m.own && m.text.join(" ").contains("로그인 버그 고쳐줘")), "the user's request in the room");
+    smoke::check(room(cx).iter().any(|m| m.who == "claude" && m.to == Some("gemini") && m.text == ["계획 부탁해"]), format!("Claude asks Gemini: {:?}", room(cx)));
+    add(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "the plan", "is_error": false}]}}));
+    smoke::check(until(cx, 6000, || room(cx).iter().any(|m| m.who == "gemini" && m.reply.is_some() && m.meta.starts_with("계획"))).await, "Gemini's plan came back");
+    add(json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": r"C:\Users\hong\app\login.rs", "old_string": "SECRET_CODE", "new_string": "x"}}]}}));
+    add(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": "updated"}]}}));
+    add(says("로그인 버그를 고쳤어요.\n```rust\nlet SECRET_CODE = 1;\n```"));
+    smoke::check(until(cx, 6000, || st(cx).rows.first().is_some_and(|r| r.3 == "끝")).await, format!("the turn is over: {:?}", st(cx).rows));
+    smoke::check(until(cx, 8000, || runs().iter().any(|c| c["input"].as_str().is_some_and(|s| s.contains("login.rs")))).await, "the end of the turn was not talked about");
+    let three = until(cx, 12000, || {
+        let r = room(cx);
+        ["claude", "chatgpt", "gemini"].iter().all(|w| r.iter().any(|m| m.who == *w && m.text.join(" ").contains(['정', '확', '벌'])))
+    })
+    .await;
+    smoke::check(three, format!("all three talk: {:?}", room(cx).iter().map(|m| (m.name, m.text.join(" "))).collect::<Vec<_>>()));
+    smoke::check(!room(cx).iter().any(|m| m.note), "a note of Jev's in a room of mine's own");
+    let sent = runs();
+    smoke::set("asked", sent.len());
+    let all = sent.iter().map(|c| c["input"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join("\n");
+    smoke::check(all.contains("로그인 버그") && all.contains("제미나이가 계획을 끝냄") && all.contains("login.rs"), format!("the facts: {all}"));
+    for gone in ["hunter2", "hong", "agy", "SECRET_CODE", "neon"] {
+        smoke::check(!all.contains(gone), format!("{gone} was sent to OpenCode"));
+    }
+    smoke::check(sent.iter().all(|c| c["locked"] == true && c["args"].as_array().unwrap().iter().any(|a| a == "--standalone")), "OpenCode ran without its lock or its own server");
+    smoke::check(!written().iter().any(|v| v.to_string().contains("hunter2")), "a password in the log");
+    // The room is this Claude tab's: a message goes into it.
+    smoke::check(st(cx).can_send, "the room cannot be written to");
+    act(cx, ws, |w, _, cx| w.pipe_draft("고마워", cx));
+    act(cx, ws, |w, win, cx| w.pipe_send(win, cx));
+    let shown = until(cx, 5000, || read(cx, ws, |w| w.engine(agent)).flatten().is_some_and(|e| e.screen_text().join("").contains("(단톡방) 고마워"))).await;
+    smoke::check(shown, format!("the Claude tab got it: {:?}", st(cx).note));
+    // Claude's own log has it too: not said twice in the room.
+    add(ask("u2", "(단톡방) 고마워"));
+    wait(cx, 2500).await;
+    smoke::check(room(cx).iter().filter(|m| m.own && m.text.join(" ").contains("고마워")).count() == 1, "the message shows twice");
+    // Answers without lines: after three a rest, and 다시 확인 ends it.
+    wait(cx, 4000).await;
+    set("garbage");
+    let n = runs().len();
+    add(says("쉬기 전에 끝낸 일"));
+    smoke::check(until(cx, 15000, || st(cx).talk == State::Resting).await, format!("resting after three: {:?}", st(cx).talk));
+    smoke::check(runs().len() == n + 3, format!("{} questions before the rest", runs().len() - n));
+    // The room goes on while the talk rests; the rest holds when the panel is opened again; what was not told is told
+    // after it.
+    add(ask("u2b", "쉬는 동안 부탁한 일"));
+    smoke::check(until(cx, 5000, || written().iter().any(|v| v["turn"] == "u2b" && v["actor"] == "user")).await, "the room stopped with the talk");
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(false), win, cx));
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
+    smoke::check(until(cx, 3000, || st(cx).talk == State::Resting).await, format!("the rest ended with the panel: {:?}", st(cx).talk));
+    set("ok");
+    act(cx, ws, |w, _, cx| w.pipe_talk_again(cx));
+    smoke::check(until(cx, 8000, || matches!(st(cx).talk, State::Ready(_))).await, "ready again");
+    smoke::check(until(cx, 12000, || runs().last().is_some_and(|c| c["input"].as_str().is_some_and(|s| s.contains("쉬는 동안")))).await, "what happened during the rest was not told");
+    // Stopped by the user: over, and not talked about.
+    wait(cx, 2000).await;
+    let n = runs().len();
+    add(json!({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}}));
+    smoke::check(until(cx, 5000, || st(cx).rows.first().is_some_and(|r| r.3 == "끝")).await, "a stopped turn stays at work");
+    wait(cx, 2000).await;
+    smoke::check(runs().len() == n, "talked about a turn the user stopped");
+    // Closed: nothing is followed or asked, whatever Claude does.
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(false), win, cx));
+    wait(cx, 700).await;
+    let (n, k) = (called().len(), written().len());
+    smoke::check(!st(cx).talking, "still talking with the panel closed");
+    add(ask("u3", "닫힌 뒤의 일"));
+    add(says("닫힌 뒤에 끝냈어요"));
+    wait(cx, 2500).await;
+    smoke::check(called().len() == n && written().len() == k, "something ran with the panel closed");
+    // Opened again: that turn is told, once.
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
+    let told = until(cx, 8000, || written().iter().any(|v| v["turn"] == "u3" && v["actor"] == "user")).await;
+    smoke::check(told, "the turn made while closed is not in the room");
+    wait(cx, 1500).await;
+    smoke::check(written().iter().filter(|v| v["turn"] == "u3" && v["kind"] == "start").count() == 1, "told twice");
+    // The switch in the settings.
+    act(cx, ws, |w, win, cx| w.pipe_talk_switch(false, win, cx));
+    smoke::check(!st(cx).talking && st(cx).open, "turned off in the settings, it still talks");
+    act(cx, ws, |w, win, cx| w.pipe_talk_switch(true, win, cx));
+    smoke::check(st(cx).talking, "turned on again");
+    // Another script starts writing this session's room: left alone from then on (after the talk begins anew).
+    set("ok");
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(false), win, cx));
+    let theirs = json!({"t": nook::pipeline::local_now(), "session": session, "task_id": "x", "repo": "d:/x", "actor": "jev", "kind": "start", "say": "스크립트의 일"});
+    let _ = nook::pipeline::append(&events, &theirs);
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
+    wait(cx, 1500).await;
+    let k = written().len();
+    add(ask("u4", "스크립트가 맡은 방"));
+    add(says("끝"));
+    wait(cx, 2500).await;
+    smoke::check(written().len() == k, format!("a room other scripts write was written to: {:?}", written().last()));
+    // A tool used: its answer is dropped, and it is not asked again however often the panel opens. (A new log: the room
+    // is this program's again.)
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(false), win, cx));
+    wait(cx, 700).await;
+    let _ = std::fs::remove_file(&events);
+    set("tool");
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
+    smoke::check(until(cx, 12000, || st(cx).talk == State::Unsafe).await, format!("a tool was used: {:?}", st(cx).talk));
+    smoke::check(!written().iter().any(|v| v["by"] == "opencode"), "lines of an answer that used a tool");
+    let n = runs().len();
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(false), win, cx));
+    act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(true), win, cx));
+    act(cx, ws, |w, _, cx| w.pipe_talk_again(cx));
+    add(says("그 뒤의 일"));
+    wait(cx, 3000).await;
+    smoke::check(st(cx).talk == State::Unsafe && runs().len() == n, "asked again after a tool was used");
     act(cx, ws, |w, win, cx| w.toggle_pipeline(Some(false), win, cx));
 }
 

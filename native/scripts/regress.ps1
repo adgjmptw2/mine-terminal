@@ -7,9 +7,9 @@
   & native\scripts\regress.ps1 -Company     # the company build (cargo build --features company --target-dir target\company)
 #>
 param([string] $Exe, [string[]] $Only, [switch] $Company)
-if (-not $Exe) { $Exe = if ($Company) { 'D:\nook\native\target\company\release\mine-native.exe' } else { 'D:\nook\native\target\release\mine-native.exe' } }
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $root = Split-Path (Split-Path $PSScriptRoot)
+if (-not $Exe) { $Exe = Join-Path $root $(if ($Company) { 'native\target\company\release\mine-native.exe' } else { 'native\target\release\mine-native.exe' }) }
 $base = Join-Path $root 'data\regress-native'
 New-Item -ItemType Directory -Force $base | Out-Null
 # The sideloaded ConPTY next to the exe, as for mine.exe.
@@ -23,13 +23,15 @@ $fontDir = Join-Path (Split-Path $Exe) 'assets'
 if ((Test-Path $ttf) -and -not (Test-Path (Join-Path $fontDir 'PretendardVariable.ttf'))) {
   New-Item -ItemType Directory -Force $fontDir | Out-Null; Copy-Item $ttf $fontDir
 }
-# branch: the smoke makes its own repository under NOOK_SMOKE_BRANCH_ROOT, outside D:\nook (whose .git would answer).
-$all = 'echo', 'ime', 'latency', 'flood', 'exit', 'tabs', 'procmon', 'branch', 'churn', 'stream', 'mem', 'ui', 'links', 'settings', 'workspaces-a', 'workspaces-b', 'agents', 'agent-fail', 'accounts', 'switch', 'shell-agent', 'chips', 'resets', 'themes', 'wallpaper', 'pane-look', 'palette', 'settings-win', 'shots', 'chat', 'pipeline'
+# branch: the smoke makes its own repository under NOOK_SMOKE_BRANCH_ROOT, outside this one (whose .git
+# would answer).
+$all = 'echo', 'ime', 'latency', 'flood', 'exit', 'tabs', 'procmon', 'branch', 'churn', 'stream', 'mem', 'ui', 'links', 'settings', 'workspaces-a', 'workspaces-b', 'agents', 'agent-fail', 'accounts', 'switch', 'shell-agent', 'chips', 'resets', 'themes', 'wallpaper', 'pane-look', 'palette', 'settings-win', 'shots', 'chat', 'pipeline', 'talk'
 # The company build has no resets, shots or pipeline smokes; its own "company" checks what it leaves out.
-if ($Company) { $all = @($all | Where-Object { $_ -notin 'resets', 'shots', 'pipeline' }) + 'company' }
+if ($Company) { $all = @($all | Where-Object { $_ -notin 'resets', 'shots', 'pipeline', 'talk' }) + 'company' }
 # workspaces-a saves, workspaces-b starts again on the same data folder and checks what came back; the folder
-# "picked" for a new workspace is a test folder outside D:\nook.
-$pick = 'D:\mine-native-smoke\pick'
+# "picked" for a new workspace is a test folder outside this repository.
+$outside = Join-Path ([IO.Path]::GetTempPath()) 'mine-native-smoke'
+$pick = Join-Path $outside 'pick'
 New-Item -ItemType Directory -Force $pick | Out-Null
 foreach ($n in $all) {
   if ($Only -and $Only -notcontains $n) { continue }
@@ -41,7 +43,7 @@ foreach ($n in $all) {
   Set-Content (Join-Path $home2 'smoke-home') 'regress.ps1'
   # NOOK_SMOKE_USAGE only where set below (one in the runner's environment would stand in for real reads), and no
   # NOOK_NO_READERS left from a measuring run in the same session (it turns the fake readers off).
-  $envs = @{ NOOK_HOME = $home2; NOOK_LOG = '1'; NOOK_SMOKE_BRANCH_ROOT = 'D:\mine-native-smoke'; NOOK_SMOKE_USAGE = ''; NOOK_NO_READERS = '' }
+  $envs = @{ NOOK_HOME = $home2; NOOK_LOG = '1'; NOOK_SMOKE_BRANCH_ROOT = $outside; NOOK_SMOKE_USAGE = ''; NOOK_NO_READERS = '' }
   # A key in the runner's own environment would make mine leave Claude sessions on their accounts (switch, chat).
   foreach ($k in 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN') { $envs[$k] = '' }
   if ($n -like 'workspaces-*') { $envs.NOOK_SMOKE_WORKSPACES = '1'; $envs.NOOK_SMOKE_PICK = $pick }
@@ -63,7 +65,7 @@ foreach ($n in $all) {
     [IO.File]::WriteAllText($copy, $text, (New-Object Text.UTF8Encoding $false))
     $envs.NOOK_PIPELINE_EVENTS = $copy
     # The room's own tab stands in for Claude Code.
-    $envs.NOOK_SMOKE_CLAUDE_EXE = 'pwsh.exe'
+    $envs.NOOK_SMOKE_CLAUDE_EXE = if (Get-Command pwsh.exe -ErrorAction SilentlyContinue) { 'pwsh.exe' } else { 'powershell.exe' }
   }
   # chips: fake usage readings (Claude 5-hour 64 / weekly 40, Codex weekly only, agy near its limit, none for OpenCode).
   if ($n -in 'chips', 'shots') {
@@ -84,7 +86,7 @@ foreach ($n in $all) {
     $envs.NOOK_SMOKE_WALLPAPER = Join-Path $wp 'pick.png'; $envs.NOOK_SMOKE_DESKTOP_WALLPAPER = Join-Path $wp 'desktop.png'
     $envs.NOOK_SMOKE_RANDOM_WALLPAPER = Join-Path $wp 'random.png'
   }
-  # palette: the theme panel's own colour (instead of Windows' colour dialog) and a desktop picture for 유리 느낌.
+  # palette: the theme panel's own colour (instead of Windows' colour dialog) and a desktop picture for the glass look.
   if ($n -eq 'palette') {
     $wp = Join-Path $base 'wallpaper-env'
     New-Item -ItemType Directory -Force $wp | Out-Null
@@ -133,6 +135,18 @@ foreach ($n in $all) {
     $envs.FAKE_CLAUDE_SESSIONS = $fake; $envs.NOOK_SMOKE_CLAUDE_CMD = Join-Path $fake 'bin\claude.cmd'
     # A key in the runner's own environment would make mine leave the sessions alone.
     foreach ($k in 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN') { $envs[$k] = '' }
+  }
+  # talk: a fake home whose Claude tab keeps a session note and a log, and a fake OpenCode (never the real one).
+  if ($n -eq 'talk') {
+    $fake = Join-Path $base 'talk-env'
+    if (Test-Path $fake) { Remove-Item $fake -Recurse -Force }
+    New-Item -ItemType Directory -Force (Join-Path $fake 'home\.claude'), (Join-Path $fake 'home\.codex'), (Join-Path $fake 'headroom') | Out-Null
+    $envs.HEADROOM_HOME = Join-Path $fake 'headroom'; $envs.USERPROFILE = Join-Path $fake 'home'; $envs.NOOK_SMOKE_ACCOUNTS = '1'
+    $envs.FAKE_CLAUDE_SESSIONS = $fake; $envs.NOOK_SMOKE_CLAUDE_EXE = 'node.exe'
+    $envs.NOOK_PIPELINE_EVENTS = Join-Path $base 'talk-events.jsonl'
+    Remove-Item $envs.NOOK_PIPELINE_EVENTS -ErrorAction SilentlyContinue
+    $envs.NOOK_SMOKE_TALK = "node $root\tests\fixtures\fake-opencode.mjs"
+    $envs.FAKE_OPENCODE_STATE = Join-Path $fake 'state.txt'; $envs.FAKE_OPENCODE_LOG = Join-Path $fake 'calls.jsonl'
   }
   $out = Join-Path $base "$n.json"
   Remove-Item $out -ErrorAction SilentlyContinue

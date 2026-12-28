@@ -1,5 +1,4 @@
-# mine-native: the spike for moving mine's UI from WebView2 to native Rust (plan/native/plan-brief.md, Neon's plan
-# in D:\ERCraft-work\agy-review\out\20261211-171401-neon-xhigh.md). Its own workspace so the current mine is untouched.
+# mine-native: mine's UI in native Rust (gpui) instead of WebView2. Its own workspace, so the older mine is untouched.
 [package]
 name = "mine-native"
 version = "0.1.1"

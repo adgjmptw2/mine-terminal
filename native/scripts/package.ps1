@@ -113,6 +113,12 @@ try {
     @{ Name = "mine-native-$version-win-x64"; Target = Join-Path $native 'target'; Features = @() },
     @{ Name = "mine-native-company-$version-win-x64"; Target = Join-Path $native 'target\company'; Features = @('--features', 'company') }
   )
+  # The folders of whoever builds it (and with them their user name) stay out of the exes: the compiler writes every
+  # source file's path into them. Added after the caller's own flags; of two rules for a path the later one wins.
+  $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+  $flagsBefore = $env:CARGO_ENCODED_RUSTFLAGS
+  $given = @(if ($flagsBefore) { $flagsBefore -split [char]0x1f } elseif ($env:RUSTFLAGS) { $env:RUSTFLAGS -split '\s+' | Where-Object { $_ } })
+  $env:CARGO_ENCODED_RUSTFLAGS = ($given + @("--remap-path-prefix=$env:USERPROFILE=~", "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$root=mine")) -join [char]0x1f
   foreach ($b in $builds) {
     $lines = & cargo build --release --offline --manifest-path $manifest --target-dir $b.Target --message-format=json-render-diagnostics @($b.Features)
     if ($LASTEXITCODE -ne 0) { throw "cargo build $($b.Features) failed ($LASTEXITCODE)" }
@@ -123,13 +129,21 @@ try {
     $b.Exe = Join-Path $work "$($b.Name).exe"
     Copy-Item -LiteralPath $exe $b.Exe
   }
+  $env:CARGO_ENCODED_RUSTFLAGS = $flagsBefore
 
-  # The company exe must not carry the parts it leaves out (their URLs, commands and the owner's tool paths); the
-  # default exe must (so it is not a company build under the default name).
-  $marks = 'konachan', 'opencode.ai/inference', '/limit-reset', 'ERCraft-work', 'rateLimitResetCredit/consume'
+  # The company exe must not carry the parts it leaves out (their URLs, commands and the group chat's agent); the
+  # default exe must (so it is not a company build under the default name). Neither may carry the builder's folders.
+  $marks = 'konachan', 'opencode.ai/inference', '/limit-reset', 'mine-chat', 'rateLimitResetCredit/consume'
+  # (as UTF-8 and as UTF-16, each byte read as one character, like the exe's below).
+  $own = @($env:USERPROFILE, $root) | ForEach-Object { $_; $_.Replace('\', '/') } | ForEach-Object {
+    [Text.Encoding]::Latin1.GetString([Text.Encoding]::UTF8.GetBytes($_)); [Text.Encoding]::Latin1.GetString([Text.Encoding]::Unicode.GetBytes($_))
+  }
   foreach ($b in $builds) {
     $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($b.Exe))
     $company = $b.Features.Count -gt 0
+    foreach ($m in $own) {
+      if ($text.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$($b.Name): the exe has the builder's own folder in it" }
+    }
     foreach ($m in $marks) {
       if ($company -and $text.Contains($m)) { throw "the company exe still has '$m'" }
       if (-not $company -and -not $text.Contains($m)) { throw "the default exe has no '$m': not the default build?" }
@@ -213,5 +227,6 @@ public static class MineRsrc {
   "licenses of $crates crates; exes checked; zips in $Out"
 }
 finally {
+  if (Test-Path variable:flagsBefore) { $env:CARGO_ENCODED_RUSTFLAGS = $flagsBefore }
   Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -1,5 +1,5 @@
 //! The pipeline panel (mine's ui/pipeline.js; right side, where the side chat goes, one of them at a time): the user's
-//! dev pipeline as group chats, one room per task, drawn like DMs in mine's colours — the agents' bubbles on the left
+//! dev pipeline as group chats, one room per task (or per Claude Code session: `talk` makes those by itself), drawn like DMs in mine's colours — the agents' bubbles on the left
 //! in runs (name over the first, picture by the last), Jev's decisions as centred notes, time lines between, who is
 //! typing; the user's own messages on the right. Read from the pipeline's own log (`nook::pipeline` reads
 //! events.jsonl while this is open; nothing runs while it is closed). A room started from a mine tab (jev.py start
@@ -25,6 +25,7 @@ use super::Workspace;
 use crate::layout::PaneId;
 use crate::markdown::{Doc, OnLink};
 use crate::pipeline_model as pm;
+use crate::talk::{self, Live, Talk};
 use crate::text_area::{AreaEvent, TextArea};
 use crate::theme::c;
 
@@ -32,6 +33,8 @@ const MAX_IMAGES: usize = 6;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// How often the "입력 중 · N분" minutes move while someone types.
 const TICK: Duration = Duration::from_secs(30);
+/// How often the panes' Claude sessions are handed to the talk (one small note read for each).
+const FEED: Duration = Duration::from_secs(2);
 /// Rooms remembered as read (the newest).
 const SEEN_KEEP: usize = 200;
 /// A brief longer than this many blocks is drawn a screenful at a time.
@@ -188,6 +191,11 @@ pub(super) struct Pipe {
     zoom: Option<(String, Option<Arc<RenderImage>>)>,
     /// Panes a message was just typed into: their Enter is on its way.
     enter_pending: HashSet<PaneId>,
+    /// What makes the rooms talk while the panel is open (`talk`), what it last said of itself, and its two tasks:
+    /// hearing from it, and telling it which sessions run.
+    talk: Option<Talk>,
+    talk_state: talk::State,
+    talk_tasks: Vec<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -203,6 +211,9 @@ pub struct PipeState {
     pub can_send: bool,
     pub note: String,
     pub draft_images: Vec<Option<String>>,
+    /// The talk runs, and what it last said of itself.
+    pub talking: bool,
+    pub talk: talk::State,
 }
 
 /// An actor's picture kind.
@@ -282,6 +293,9 @@ impl Workspace {
             thumbs: HashMap::new(),
             zoom: None,
             enter_pending: HashSet::new(),
+            talk: None,
+            talk_state: talk::State::Off,
+            talk_tasks: Vec::new(),
             _subs: vec![sub],
         }
     }
@@ -340,8 +354,11 @@ impl Workspace {
                 }
             }));
             self.pipe_focus(window, cx);
+            self.pipe_talk_sync(window, cx);
         } else if let Some(p) = self.pipe.as_mut() {
             p.open = false;
+            p.talk = None;
+            p.talk_tasks.clear();
             p.reader.close();
             p.tx = None;
             p.reading = None;
@@ -1053,6 +1070,8 @@ impl Workspace {
                 can_send: false,
                 note: String::new(),
                 draft_images: Vec::new(),
+                talking: false,
+                talk: talk::State::Off,
             };
         };
         let rows = p
@@ -1072,6 +1091,8 @@ impl Workspace {
             can_send: self.pipe_current().is_some_and(|t| self.pipe_can_send(t)),
             note: draft.note,
             draft_images: draft.images.iter().map(|s| s.name.clone()).collect(),
+            talking: p.talk.is_some(),
+            talk: p.talk_state.clone(),
         }
     }
 
@@ -1224,15 +1245,20 @@ impl Workspace {
         if !p.loaded {
             return center(div()).child("읽는 중…").into_any_element();
         }
-        if p.missing {
-            let path = nook::pipeline::events_path().display().to_string();
-            return center(div()).pt(px(40.)).child("기록 파일이 없습니다").child(div().text_size(px(11.)).child(path)).into_any_element();
-        }
-        if p.tasks.is_empty() {
-            return center(div()).pt(px(40.)).child("아직 기록이 없습니다").into_any_element();
+        let talk = self.render_talk(cx);
+        if p.missing || p.tasks.is_empty() {
+            return match talk {
+                Some(card) => div().pt(px(24.)).child(card).into_any_element(),
+                None => center(div()).pt(px(40.)).child("아직 대화가 없습니다").into_any_element(),
+            };
         }
         let today = pm::today();
+        let ready = matches!(p.talk_state, talk::State::Ready(_));
         let mut col = div().flex().flex_col().pt(px(2.));
+        // With rooms to show, only what the user can do something about stands above them.
+        if !ready && p.talk.is_some() {
+            col = col.children(talk.map(|card| div().pb(px(8.)).child(card)));
+        }
         for (t, r) in p.tasks.iter().zip(&p.rows) {
             let unread = r.unread;
             let (bg, fg) = match t.state {
@@ -1305,12 +1331,15 @@ impl Workspace {
         col.into_any_element()
     }
 
-    fn render_room(&mut self, _t: &pm::Task, mono: &SharedString, me: WeakEntity<Workspace>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_room(&mut self, t: &pm::Task, mono: &SharedString, me: WeakEntity<Workspace>, cx: &mut Context<Self>) -> AnyElement {
         let p_ = c();
         let msgs = self.pipe.as_ref().and_then(|p| p.room.as_ref()).map(|r| Rc::clone(&r.2)).unwrap_or_default();
         let typing = self.pipe.as_ref().map(|p| p.room_typing.clone()).unwrap_or_default();
         let now = pm::now_ms();
         let mut col = div().flex().flex_col().pb(px(4.));
+        if pm::talks(t) {
+            col = col.child(div().pt(px(6.)).px(px(16.)).text_center().text_size(px(11.)).text_color(rgb(p_.muted)).child("AI들의 말은 OpenCode가 실제로 한 일을 보고 대신 지어요"));
+        }
         if msgs.is_empty() {
             col = col.child(div().pt(px(20.)).flex().justify_center().text_size(px(12.)).text_color(rgb(p_.muted)).child("단계가 없습니다"));
         }
@@ -1661,6 +1690,197 @@ impl Workspace {
             .child(bar)
             .children(note.map(|(t, col)| div().px(px(8.)).pt(px(4.)).text_size(px(11.)).text_color(rgb(col)).child(t)))
             .into_any_element()
+    }
+}
+
+// ---- the talk ---------------------------------------------------------------------------------------------------
+
+impl Workspace {
+    /// The talk runs while the panel is open and the settings let it: started, stopped, or started again with another
+    /// model. A test run has one only when it names a stand-in for OpenCode.
+    pub(super) fn pipe_talk_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let o = &self.config.orchestration;
+        let want = self.pipe_open() && o.progress_chat && (crate::smoke::name().is_none() || nook::paths::env("NOOK_SMOKE_TALK").is_some());
+        let (model, run) = (o.chat_model.clone(), self.run_id.clone());
+        let Some(p) = self.pipe.as_mut() else { return };
+        if p.talk.as_ref().map(|t| t.model.as_str()) == want.then_some(model.as_str()) {
+            return;
+        }
+        p.talk = None;
+        p.talk_tasks.clear();
+        p.talk_state = talk::State::Off;
+        if want {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<talk::State>();
+            p.talk_state = talk::State::Checking;
+            p.talk = Some(Talk::start(model, run, move |s| tx.unbounded_send(s).is_ok()));
+            let hear = cx.spawn_in(window, async move |ws: WeakEntity<Workspace>, cx: &mut AsyncWindowContext| {
+                while let Some(s) = rx.next().await {
+                    let heard = ws.update(cx, |ws, cx| {
+                        if let Some(p) = ws.pipe.as_mut() {
+                            p.talk_state = s;
+                        }
+                        cx.notify();
+                    });
+                    if heard.is_err() {
+                        break;
+                    }
+                }
+            });
+            let feed = cx.spawn_in(window, async move |ws: WeakEntity<Workspace>, cx: &mut AsyncWindowContext| {
+                while let Ok(true) = ws.update(cx, |ws, _| ws.pipe_talk_feed()) {
+                    cx.background_executor().timer(FEED).await;
+                }
+            });
+            p.talk_tasks = vec![hear, feed];
+        }
+        cx.notify();
+    }
+
+    /// Tells the talk which Claude Code sessions run in the panes now. False: there is none to tell.
+    fn pipe_talk_feed(&mut self) -> bool {
+        if self.pipe.as_ref().is_none_or(|p| p.talk.is_none()) {
+            return false;
+        }
+        let mut ids: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.ended.is_none() && p.face() == Kind::Claude).map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        let mut found: Vec<Live> = Vec::new();
+        for id in ids {
+            self.claude_note(id);
+            let Some((dir, pid, at)) = self.panes.get(&id).and_then(|p| p.note.clone()) else { continue };
+            // Caught mid-write: the next time.
+            let Some(s) = super::switch::read_note(&dir, pid, at) else { continue };
+            // One session resumed in two panes has one room.
+            if found.iter().any(|l| l.session == s.id) {
+                continue;
+            }
+            found.push(Live { folder: super::switch::project_key(&s.cwd), session: s.id, dir: s.dir, pane: id.to_string(), pid: s.pid, cwd: s.cwd });
+        }
+        if let Some(t) = self.pipe.as_ref().and_then(|p| p.talk.as_ref()) {
+            t.live(found);
+        }
+        true
+    }
+
+    /// Looks for OpenCode again.
+    pub fn pipe_talk_again(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = self.pipe.as_ref().and_then(|p| p.talk.as_ref()) {
+            t.retry();
+        }
+        cx.notify();
+    }
+
+    pub fn pipe_talk_switch(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_settings_values("orchestration", &[("progress_chat", Value::from(on))], window, cx);
+    }
+
+    /// Why the three do not talk and what to do about it, or that they are ready. None: nothing to say (a test run).
+    fn render_talk(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use talk::State as S;
+        const INSTALL: (&str, &str) = ("설치", "winget install Anomaly.OpenCode");
+        const LOGIN: (&str, &str) = ("로그인", "opencode auth login");
+        #[derive(PartialEq)]
+        enum Do {
+            On,
+            Again,
+            Settings,
+            Off,
+        }
+        let p_ = c();
+        let p = self.pipe.as_ref()?;
+        let off = !self.config.orchestration.progress_chat;
+        if !off && p.talk.is_none() {
+            return None;
+        }
+        let who = "Claude가 일하는 동안 Claude·ChatGPT·Gemini가 그 일을 두고 여기서 이야기해요.";
+        let paste = "PowerShell 탭에 붙여 넣고, 끝나면 다시 확인을 누르세요.";
+        let (title, body, steps, does): (&str, String, Vec<(&'static str, &'static str)>, Vec<(&'static str, Do)>) = match &p.talk_state {
+            _ if off => ("AI들의 대화를 꺼 뒀어요", format!("켜면 {who}"), vec![], vec![("켜기", Do::On)]),
+            S::Off | S::Checking => ("OpenCode가 연결돼 있는지 보는 중이에요…", String::new(), vec![], vec![]),
+            S::NoCli => ("OpenCode를 연결하면 AI들이 이야기해요", format!("{who} 이 PC에서는 OpenCode를 아직 못 찾았어요. {paste}"), vec![INSTALL, LOGIN], vec![("다시 확인", Do::Again), ("안 쓸래요", Do::Off)]),
+            S::NoLogin => ("OpenCode에 로그인하면 AI들이 이야기해요", format!("{who} {paste}"), vec![LOGIN], vec![("다시 확인", Do::Again), ("안 쓸래요", Do::Off)]),
+            S::NoModel => (
+                "대사를 쓸 모델을 정해 주세요",
+                "연결된 모델 가운데 요금 걱정 없이 고를 만한 것이 없었어요. 아래 명령에 나온 이름 하나를 설정의 \"대사 모델\"에 적으면 돼요.".into(),
+                vec![("모델 보기", "opencode models")],
+                vec![("설정 열기", Do::Settings), ("다시 확인", Do::Again), ("안 쓸래요", Do::Off)],
+            ),
+            S::Ready(_) => (
+                "대화방이 준비됐어요",
+                "Claude 탭에서 일을 시키면 Claude·ChatGPT·Gemini가 여기서 이야기해요. 부탁한 말의 앞부분과 한 일 요약이 OpenCode로 가요. 코드는 보내지 않고, 비밀번호처럼 보이는 것은 가려요.".into(),
+                vec![],
+                vec![],
+            ),
+            S::Resting => ("OpenCode가 답을 안 해서 잠깐 쉬고 있어요", "5분 뒤에 알아서 다시 해 봐요. 앞의 대화는 그대로 있어요.".into(), vec![], vec![("지금 다시", Do::Again)]),
+            S::Unsafe => (
+                "안전을 위해 대화를 멈췄어요",
+                "대사만 써야 할 OpenCode가 파일이나 명령을 다루려고 했어요. 그 답은 버렸어요. OpenCode를 새 판으로 올리고 mine을 다시 켜 보세요.".into(),
+                vec![],
+                vec![],
+            ),
+        };
+        let btn = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .h(px(28.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .bg(rgb(p_.highest))
+                .text_size(px(12.))
+                .text_color(rgb(p_.fg))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(|s| s.bg(p_.ink(0.16)))
+                .child(label)
+        };
+        let mut card = div()
+            .id("pipe-talk")
+            .w_full()
+            .min_w_0()
+            .p(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(14.))
+            .bg(rgb(p_.high))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(p_.fg)).child(title));
+        if !body.is_empty() {
+            card = card.child(div().text_size(px(12.)).line_height(px(12. * 1.55)).text_color(rgb(p_.fg2)).child(body));
+        }
+        for (i, (label, command)) in steps.into_iter().enumerate() {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(div().flex_none().text_size(px(11.5)).text_color(rgb(p_.fg2)).child(label))
+                    .child(div().flex_1().min_w_0().px(px(8.)).py(px(5.)).rounded(px(8.)).bg(p_.ink(0.07)).text_size(px(11.)).font_family(self.mono_family()).text_color(rgb(p_.fg)).child(command))
+                    .child(btn(["pipe-talk-copy-0", "pipe-talk-copy-1"][i.min(1)], "복사").on_click(cx.listener(move |ws, _: &ClickEvent, _w, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.to_string()));
+                        ws.notice_as(format!("복사했어요: {command}"), super::overlays::ToastKind::Plain, cx);
+                    }))),
+            );
+        }
+        if !does.is_empty() {
+            card = card.child(div().flex().flex_wrap().gap(px(6.)).children(does.into_iter().map(|(label, what)| {
+                let id = match what {
+                    Do::On => "pipe-talk-on",
+                    Do::Again => "pipe-talk-again",
+                    Do::Settings => "pipe-talk-settings",
+                    Do::Off => "pipe-talk-off",
+                };
+                btn(id, label).on_click(cx.listener(move |ws, _: &ClickEvent, window, cx| match what {
+                    Do::On => ws.pipe_talk_switch(true, window, cx),
+                    Do::Off => ws.pipe_talk_switch(false, window, cx),
+                    Do::Settings => ws.open_settings(Some("orchestration"), window, cx),
+                    Do::Again => ws.pipe_talk_again(cx),
+                }))
+            })));
+        }
+        Some(card.into_any_element())
     }
 }
 

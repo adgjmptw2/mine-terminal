@@ -6,7 +6,7 @@
 .EXAMPLE
   & scripts\smoke-accounts.ps1 -Exe target\debug\mine.exe
 #>
-param([string] $Exe = 'target\debug\mine.exe', [string] $Root = 'D:\nook\data\smoke-acc')
+param([string] $Exe = 'target\debug\mine.exe', [string] $Root = (Join-Path (Split-Path $PSScriptRoot) 'data\smoke-acc'))
 
 $ErrorActionPreference = 'Stop'
 $exePath = (Resolve-Path $Exe).Path
@@ -32,10 +32,10 @@ New-Item -ItemType Directory -Force $ws2 | Out-Null
   NOOK_HOME = (Join-Path $Root 'mine'); HEADROOM_HOME = (Join-Path $Root 'headroom'); USERPROFILE = $home2; NOOK_LOG = '1'
   NOOK_SMOKE_PICK = $ws2
   # A usage chip click opens an agent tab: fake agents only (never the real tools).
-  NOOK_AGENT_CMD_CLAUDE = 'node D:\nook\tests\fixtures\fake-agent.mjs claude'
-  NOOK_AGENT_CMD_CODEX = 'node D:\nook\tests\fixtures\fake-agent.mjs codex'
-  NOOK_AGENT_CMD_AGY = 'node D:\nook\tests\fixtures\fake-agent.mjs agy'
-  NOOK_AGENT_CMD_OPENCODE = 'node D:\nook\tests\fixtures\fake-agent.mjs opencode'
+  NOOK_AGENT_CMD_CLAUDE = "node $(Split-Path $PSScriptRoot)\tests\fixtures\fake-agent.mjs claude"
+  NOOK_AGENT_CMD_CODEX = "node $(Split-Path $PSScriptRoot)\tests\fixtures\fake-agent.mjs codex"
+  NOOK_AGENT_CMD_AGY = "node $(Split-Path $PSScriptRoot)\tests\fixtures\fake-agent.mjs agy"
+  NOOK_AGENT_CMD_OPENCODE = "node $(Split-Path $PSScriptRoot)\tests\fixtures\fake-agent.mjs opencode"
 } | Out-Null
 
 $problems = @()

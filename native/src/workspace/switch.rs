@@ -119,7 +119,7 @@ fn session_id_ok(s: &str) -> bool {
 }
 
 /// Claude Code's folder name for a project: every character but ASCII letters and digits as '-'.
-fn project_key(cwd: &str) -> String {
+pub(super) fn project_key(cwd: &str) -> String {
     cwd.encode_utf16().map(|u| if (u as u8 as u16) == u && (u as u8).is_ascii_alphanumeric() { u as u8 as char } else { '-' }).collect()
 }
 

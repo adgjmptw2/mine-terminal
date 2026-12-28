@@ -156,6 +156,7 @@ impl Workspace {
         }
         self.apply_theme(window, cx);
         self.settings_fields_refresh(window, cx);
+        self.pipe_talk_sync(window, cx);
         self.warn(&problems, cx);
         cx.notify();
     }

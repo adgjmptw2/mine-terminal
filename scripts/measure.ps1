@@ -11,7 +11,7 @@ param(
   [string] $ArgLine = '',
   [int] $SettleSec = 8,
   [int] $IdleSec = 15,
-  [string] $NookHome = 'D:\nook\data\measure',
+  [string] $NookHome = (Join-Path (Split-Path $PSScriptRoot) 'data\measure'),
   # Built by `cargo build --release --example privws`.
   [string] $PrivWs = (Join-Path (Split-Path $PSScriptRoot) 'target\release\examples\privws.exe')
 )
