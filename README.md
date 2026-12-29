@@ -27,7 +27,15 @@ Rust(`x86_64-pc-windows-gnu`) + [wry](https://github.com/tauri-apps/wry)·[tao](
   규칙이 정했으면 "규칙"). 고른 칸의 Claude Code 세션 것을 보이고, 홈이나 셸 칸에서는 모든 세션을 합침. Claude Code의 세션
   기록(`~\.claude\projects`)에서 시각·모델 이름·추론 수준만 읽고 부탁한 글과 답은 갖고 있지 않으며 어디에도 보내지 않음.
   안 보이거나 mine이 뒤에 있으면 읽기를 쉼. 창이 640px보다 낮으면 숨음. 끝을 알 수 없는 일은 20분 뒤 지움. 따로 만든 실행
-  파일로 감싸 부른 AI는 못 알아봄.
+  파일로 감싸 부른 AI는 못 알아봄. 줄은 아래 설정에서 일을 맡은 AI와 그동안 일한 AI만(Claude는 늘). 아직 일하지 않은 줄은
+  설정의 모델·역할·추론을 보이고, 설정을 바꾸면 바로 따라 바뀜(일하는 중이면 실제로 부른 것).
+- **오케스트레이션 설정**(설정 → 오케스트레이션): 기획·검수·두 번째 검수·사용자 눈으로 점검을 Claude·Codex·agy·OpenCode 중
+  누가 어떤 모델과 추론으로 할지, 코딩을 맡길 Claude 모델과 추론, 언제 할지(큰 일만·항상·안 함), Jev에게 맡길지와 Jev가 못
+  정했을 때의 추론, 한도와 넘었을 때 할 일. 고른 것이 Claude에게 가려면 **연결하기**를 한 번 눌러야 함: `~\.claude\settings.json`의
+  `SessionStart`에 한 줄이 들어가고(고치기 바로 전 것은 옆에 `settings.json.before-mine`으로 남음), mine에서 새로 켜는 Claude Code부터 따름.
+  mine 밖에서 켠 Claude에는 아무 말도 하지 않음. **mine을 지우기 전에는 연결 끊기**를 누르기(그 줄만 빠짐). 없는 도구를 고르면
+  Claude가 대신하고, "있는 도구로 맞추기"가 한 번에 바꿔 줌. Jev는 headroom과 환경 변수 `OPENCODE_API_KEY`가 있어야 하고, 할
+  일을 줄인 한두 문장이 Jev에게 감. Claude Code 2.1.139 이상이어야 함. 규칙은 Claude에게 하는 부탁이라 늘 그대로 지켜지는 것은 아님.
 - **칸**: 둥근 카드와 머리줄 — 셸·에이전트 이름, 기본이 아닌 계정, 시작 폴더, git 브랜치(`.git/HEAD`만 읽음,
   git 실행 안 함. mine이 앞에 있는 동안 3초마다 다시 읽어 `git switch`가 바로 보임, 뒤에 있으면 쉼, 시작 폴더 기준),
   **CPU·메모리**(그 칸의 셸과 그 아래 프로세스. CPU는 PC 전체 대비 = 작업 관리자 기준, 메모리는
@@ -245,6 +253,7 @@ node --test ui/tests/*.mjs     # 페이지 (화면 없는 부분)
 | `pipeline` | 파이프라인 패널(단톡방): 작업 목록·안 읽음 점·말풍선·입력 중 표시·브리프 읽기·채팅과 번갈아·닫으면 읽기 멈춤 | `NOOK_PIPELINE_EVENTS=<tests\fixtures\pipeline\events.template.jsonl의 {DIR}를 그 폴더로, {NOW}를 지금 시각(yyyy-MM-dd HH:mm:ss)으로 바꾼 파일>` |
 | `talk`(mine-native) | 단톡방이 스크립트 없이 이야기함: 연결 전·후, 가려서 보내기, 셋의 대사, 실패하면 쉼, 닫으면 멈춤, 바꾼 이름과 칸 자리 | `native\scripts\regress.ps1 -Only talk`(가짜 Claude와 `tests\fixtures\fake-opencode.mjs`) |
 | `tracks`(mine-native) | 오케스트레이션 표시: 기본은 꺼짐, 켜면 설정에 남음, 두 모양, 칸을 옮기면 그 세션 것으로, 셸·홈에서는 모두 합쳐서, 누가 정했는지, 끄면 남는 것 없음 | `native\scripts\regress.ps1 -Only tracks`(가짜 Claude 두 개) |
+| `orchestration`(mine-native) | 오케스트레이션 설정: 누르기 전에는 Claude Code 설정을 안 건드림, 연결하면 한 줄만, 고른 것이 규칙과 왼쪽 아래 줄에 바로, 끊으면 파일이 처음 그대로, 직접 만든 훅이 있으면 두 번 말하지 않음 | `native\scripts\regress.ps1 -Only orchestration`(가짜 홈) |
 | `idle3` | 탭 3개로 쉬기(끝나지 않음) | `scripts\measure.ps1`용 |
 
 시험 실행은 사용량(`NOOK_SMOKE_USAGE=1`)과 초기화권(`NOOK_SMOKE_RESETS=1`)을 켤 때만 읽음. 창 없이 확인하는

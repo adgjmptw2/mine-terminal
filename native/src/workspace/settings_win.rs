@@ -18,24 +18,23 @@ fn sections() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
     SECTIONS.iter().filter(|s| !(crate::COMPANY && s.0 == "orchestration"))
 }
 
-/// The text fields: font, start folder (terminal), Astra's model (orchestration).
+/// The text fields: font, start folder (terminal), the models of the orchestration's stages and of its group chat.
 #[derive(Clone, Copy, PartialEq)]
-enum Field {
+pub(super) enum Field {
     Font,
     Start,
-    Astra,
-    /// The model that writes the group chat (orchestration).
-    Chat,
+    /// A model, by its key in [orchestration].
+    Model(&'static str),
 }
+
+const FIELDS: [Field; 7] =
+    [Field::Font, Field::Start, Field::Model("plan_model"), Field::Model("review_model"), Field::Model("review2_model"), Field::Model("critic_model"), Field::Model("chat_model")];
 
 pub(super) struct SettingsWin {
     section: &'static str,
     /// A shortcut being recorded for action `id`, and what the last press came to (text, refused).
     capture: Option<(&'static str, Option<(String, bool)>)>,
-    font: Entity<TextInput>,
-    start: Entity<TextInput>,
-    astra: Entity<TextInput>,
-    chat: Entity<TextInput>,
+    inputs: Vec<(Field, Entity<TextInput>)>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     /// Fields typed in since they last showed what settings say: only these are saved (an untouched field never
@@ -64,14 +63,18 @@ impl Workspace {
         self.programs = None;
         self.close_palette(false, window, cx);
         self.theme_panel_close(false, window, cx);
-        let t = self.config.terminal.clone();
-        let font = cx.new(|cx| TextInput::new(&t.font_family, "", window, cx));
-        let start = cx.new(|cx| TextInput::new(&t.start_dir, "사용자 폴더", window, cx));
-        let astra = cx.new(|cx| TextInput::new(&self.config.orchestration.astra_model, "", window, cx));
-        let chat = cx.new(|cx| TextInput::new(&self.config.orchestration.chat_model, "알아서 고름", window, cx));
         let mut subs = Vec::new();
-        for (input, field) in [(&font, Field::Font), (&start, Field::Start), (&astra, Field::Astra), (&chat, Field::Chat)] {
-            subs.push(cx.subscribe_in(input, window, move |ws, _, ev: &InputEvent, window, cx| match ev {
+        let mut inputs = Vec::new();
+        for field in FIELDS {
+            let empty = match field {
+                Field::Font => "",
+                Field::Start => "사용자 폴더",
+                Field::Model("chat_model") => "알아서 고름",
+                Field::Model(_) => "도구가 고름",
+            };
+            let input = cx.new(|cx| TextInput::new(&self.field_saved(field), empty, window, cx));
+            inputs.push((field, input.clone()));
+            subs.push(cx.subscribe_in(&input, window, move |ws, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Submit { .. } => {
                     ws.commit_field(field, window, cx);
                     ws.settings_focus_self(window, cx);
@@ -98,7 +101,8 @@ impl Workspace {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let section = section.unwrap_or(self.settings_last);
-        self.settings_win = Some(SettingsWin { section, capture: None, font, start, astra, chat, focus, scroll: ScrollHandle::new(), dirty: Vec::new(), _subs: subs });
+        self.orch_opened();
+        self.settings_win = Some(SettingsWin { section, capture: None, inputs, focus, scroll: ScrollHandle::new(), dirty: Vec::new(), _subs: subs });
         cx.notify();
     }
 
@@ -125,28 +129,31 @@ impl Workspace {
         }
     }
 
-    fn field_input(&self, f: Field) -> Option<Entity<TextInput>> {
-        let s = self.settings_win.as_ref()?;
-        Some(match f {
-            Field::Font => s.font.clone(),
-            Field::Start => s.start.clone(),
-            Field::Astra => s.astra.clone(),
-            Field::Chat => s.chat.clone(),
-        })
+    pub(super) fn field_input(&self, f: Field) -> Option<Entity<TextInput>> {
+        self.settings_win.as_ref()?.inputs.iter().find(|i| i.0 == f).map(|i| i.1.clone())
     }
 
     fn field_saved(&self, f: Field) -> String {
         match f {
             Field::Font => self.config.terminal.font_family.clone(),
             Field::Start => self.config.terminal.start_dir.clone(),
-            Field::Astra => self.config.orchestration.astra_model.clone(),
-            Field::Chat => self.config.orchestration.chat_model.clone(),
+            Field::Model(key) => {
+                let o = &self.config.orchestration;
+                match key {
+                    "plan_model" => &o.plan_model,
+                    "review_model" => &o.review_model,
+                    "review2_model" => &o.review2_model,
+                    "critic_model" => &o.critic_model,
+                    _ => &o.chat_model,
+                }
+                .clone()
+            }
         }
     }
 
     /// Every field typed in, saved (closing, another control pressed).
     fn commit_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for f in [Field::Font, Field::Start, Field::Astra, Field::Chat] {
+        for f in FIELDS {
             self.commit_field(f, window, cx);
         }
     }
@@ -167,8 +174,7 @@ impl Workspace {
         let saved = match f {
             Field::Font => self.save_settings_values("terminal", &[("font_family", Value::from(text))], window, cx),
             Field::Start => self.save_settings_values("terminal", &[("start_dir", Value::from(text))], window, cx),
-            Field::Astra => self.save_settings_values("orchestration", &[("astra_model", Value::from(text))], window, cx),
-            Field::Chat => self.save_settings_values("orchestration", &[("chat_model", Value::from(text))], window, cx),
+            Field::Model(key) => self.save_settings_values("orchestration", &[(key, Value::from(text))], window, cx),
         };
         if !saved {
             self.revert_field(f, cx);
@@ -187,12 +193,12 @@ impl Workspace {
 
     /// The settings field the keyboard is in, if any (a shell ending behind the window must not take it away).
     pub(super) fn settings_field_focus(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
-        [Field::Font, Field::Start, Field::Astra, Field::Chat].iter().filter_map(|f| self.field_input(*f)).map(|i| i.read(cx).focus_handle().clone()).find(|h| h.is_focused(window))
+        FIELDS.iter().filter_map(|f| self.field_input(*f)).map(|i| i.read(cx).focus_handle().clone()).find(|h| h.is_focused(window))
     }
 
     /// Fields not typed in show what settings say (after a save here, or an edit of the file).
     pub(super) fn settings_fields_refresh(&mut self, _window: &Window, cx: &mut Context<Self>) {
-        for f in [Field::Font, Field::Start, Field::Astra, Field::Chat] {
+        for f in FIELDS {
             let Some(input) = self.field_input(f) else { return };
             if !self.settings_win.as_ref().is_some_and(|s| s.dirty.contains(&f)) {
                 let saved = self.field_saved(f);
@@ -221,7 +227,7 @@ impl Workspace {
     }
 
     /// A control (not a field) pressed: what was typed is saved and the keyboard comes back to the window.
-    fn settings_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn settings_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_fields(window, cx);
         self.settings_focus_self(window, cx);
     }
@@ -247,7 +253,7 @@ impl Workspace {
             return true;
         }
         // A text field has the keys (its Esc puts the value back; Enter saves).
-        let in_field = [Field::Font, Field::Start, Field::Astra, Field::Chat].iter().any(|f| self.field_input(*f).is_some_and(|i| i.read(cx).focus_handle().is_focused(window)));
+        let in_field = FIELDS.iter().any(|f| self.field_input(*f).is_some_and(|i| i.read(cx).focus_handle().is_focused(window)));
         if in_field {
             return false;
         }
@@ -320,6 +326,10 @@ impl Workspace {
                     .child("settings.toml 열기")
                     .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.run_command("settings-file", window, cx))),
             );
+        if section == "orchestration" {
+            // Shown for the first time since the window opened: looked up in the background.
+            self.orch_shown(cx);
+        }
         let title = sections().find(|s| s.0 == section).map_or("", |s| s.1);
         let body = match section {
             "look" => vec![self.settings_card(None, vec![self.theme_controls(cx)])],
@@ -383,7 +393,7 @@ impl Workspace {
         Some(deferred(back).with_priority(2).into_any_element())
     }
 
-    fn settings_card(&self, title: Option<&str>, rows: Vec<AnyElement>) -> AnyElement {
+    pub(super) fn settings_card(&self, title: Option<&str>, rows: Vec<AnyElement>) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -401,7 +411,7 @@ impl Workspace {
 
 /// A row: its label (and a muted note), then what it holds. In a narrow window what it holds goes on to the next line
 /// before the label is squeezed below a few syllables (a long label still wraps between its words).
-fn srow(label: impl Into<SharedString>, note: Option<String>, right: Vec<AnyElement>) -> AnyElement {
+pub(super) fn srow(label: impl Into<SharedString>, note: Option<String>, right: Vec<AnyElement>) -> AnyElement {
     let label: SharedString = label.into();
     let min = if label.is_empty() { 0. } else { 84. };
     div()
@@ -440,7 +450,7 @@ fn switch(id: impl Into<SharedString>, on: bool) -> gpui::Stateful<gpui::Div> {
         )
 }
 
-fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, enabled: bool) -> gpui::Stateful<gpui::Div> {
+pub(super) fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, enabled: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(gpui::ElementId::Name(id.into()))
         .flex_none()
@@ -458,13 +468,21 @@ fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, enabled: 
         .child(label.into())
 }
 
-fn field(input: Entity<TextInput>) -> AnyElement {
+pub(super) fn field(input: Entity<TextInput>) -> AnyElement {
     div().flex_shrink(1.).min_w(px(80.)).w(px(220.)).h(px(30.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(hex(c().high)).text_size(px(12.)).font_family("Cascadia Mono").child(input).into_any_element()
 }
 
 impl Workspace {
-    /// A segmented choice whose click writes `values(v)` into [`section`].
-    fn sseg(&self, id: &'static str, section: &'static str, key: &'static str, cur: String, options: &[(&'static str, &'static str)], cx: &mut Context<Self>) -> AnyElement {
+    /// A segmented choice whose click writes its value into [`section`].`key`.
+    pub(super) fn sseg(&self, id: &'static str, section: &'static str, key: &'static str, cur: String, options: &[(&'static str, &'static str)], cx: &mut Context<Self>) -> AnyElement {
+        self.seg_with(id, cur, options, cx, move |ws, v, window, cx| {
+            let value = if key == "line_height" { Value::from(v.parse::<f64>().unwrap_or(1.2)) } else { Value::from(v) };
+            ws.save_settings_values(section, &[(key, value)], window, cx);
+        })
+    }
+
+    /// The same with `pick` for what its click does.
+    pub(super) fn seg_with(&self, id: &'static str, cur: String, options: &[(&'static str, &'static str)], cx: &mut Context<Self>, pick: impl Fn(&mut Workspace, &'static str, &mut Window, &mut Context<Workspace>) + Clone + 'static) -> AnyElement {
         // In a narrow window its options go on to a second line rather than past the edge.
         div()
             .flex_none()
@@ -476,6 +494,7 @@ impl Workspace {
             .bg(hex(c().high))
             .children(options.iter().map(|&(v, label)| {
                 let on = cur == v;
+                let pick = pick.clone();
                 div()
                     .id(SharedString::from(format!("{id}-{v}")))
                     .h(px(26.))
@@ -490,15 +509,14 @@ impl Workspace {
                     .child(label)
                     .on_click(cx.listener(move |ws, _: &ClickEvent, window, cx| {
                         ws.settings_control(window, cx);
-                        let value = if key == "line_height" { Value::from(v.parse::<f64>().unwrap_or(1.2)) } else { Value::from(v) };
-                        ws.save_settings_values(section, &[(key, value)], window, cx);
+                        pick(ws, v, window, cx);
                     }))
             }))
             .into_any_element()
     }
 
     /// A switch writing the opposite of `on` into [`section`].`key`.
-    fn sswitch(&self, section: &'static str, key: &'static str, on: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn sswitch(&self, section: &'static str, key: &'static str, on: bool, cx: &mut Context<Self>) -> AnyElement {
         switch(format!("sw-{key}"), on)
             .on_click(cx.listener(move |ws, _: &ClickEvent, window, cx| {
                 ws.settings_control(window, cx);
@@ -507,7 +525,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn stepper(&self, id: &'static str, value: String, minus: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static, plus: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn stepper(&self, id: &'static str, value: String, minus: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static, plus: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static, cx: &mut Context<Self>) -> AnyElement {
         let b = |id: String, glyph: &'static str| div().id(SharedString::from(id)).w(px(26.)).h(px(26.)).flex().items_center().justify_center().rounded_full().hover(|s| s.bg(ink(0.08))).child(glyph);
         div()
             .flex_none()
@@ -555,8 +573,7 @@ impl Workspace {
 
     fn section_terminal(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = self.config.terminal.clone();
-        let Some(s) = self.settings_win.as_ref() else { return vec![] };
-        let (font, start) = (s.font.clone(), s.start.clone());
+        let (Some(font), Some(start)) = (self.field_input(Field::Font), self.field_input(Field::Start)) else { return vec![] };
         let size = |d: f32| move |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
             ws.commit_fields(window, cx);
             let v = (ws.config.terminal.font_size + d).clamp(6., 48.);
@@ -787,60 +804,6 @@ impl Workspace {
         vec![self.settings_card(None, rows)]
     }
 
-    fn section_orchestration(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let o = self.config.orchestration.clone();
-        let Some((astra, chat)) = self.settings_win.as_ref().map(|s| (s.astra.clone(), s.chat.clone())) else { return vec![] };
-        let depth: &[(&str, &str)] = &[("auto", "자동"), ("high", "high"), ("xhigh", "xhigh")];
-        let rounds = |d: i64| move |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
-            let v = (ws.config.orchestration.max_fix_rounds as i64 + d).clamp(1, 3);
-            ws.save_settings_values("orchestration", &[("max_fix_rounds", Value::from(v))], window, cx);
-        };
-        vec![
-            self.settings_card(
-                Some("기획"),
-                vec![
-                    srow("실행", None, vec![self.sseg("o-plan", "orchestration", "plan_mode", o.plan_mode.clone(), &[("auto", "자동"), ("always", "항상"), ("never", "안 함")], cx)]),
-                    srow("모델", Some("Neon".into()), vec![]),
-                    srow("깊이", None, vec![self.sseg("o-pdepth", "orchestration", "plan_depth", o.plan_depth.clone(), depth, cx)]),
-                ],
-            ),
-            self.settings_card(
-                Some("코딩"),
-                vec![
-                    srow("모델", None, vec![self.sseg("o-coder", "orchestration", "coder", o.coder.clone(), &[("auto", "자동"), ("opus", "Opus 고정")], cx)]),
-                    srow("깊이", None, vec![self.sseg("o-cdepth", "orchestration", "code_effort", o.code_effort.clone(), depth, cx)]),
-                ],
-            ),
-            self.settings_card(
-                Some("검수"),
-                vec![
-                    srow("엔진", None, vec![self.sseg("o-review", "orchestration", "review", o.review.clone(), &[("auto", "자동"), ("astra", "Astra"), ("astra+neon", "Astra+Neon"), ("neon", "Neon")], cx)]),
-                    srow("Carbon 허용", None, vec![self.sswitch("orchestration", "allow_carbon", o.allow_carbon, cx)]),
-                    srow("Astra 모델", None, vec![field(astra)]),
-                    srow("Astra 깊이", None, vec![self.sseg("o-aeffort", "orchestration", "astra_effort", o.astra_effort.clone(), &[("high", "high"), ("xhigh", "xhigh")], cx)]),
-                ],
-            ),
-            self.settings_card(
-                Some("반복"),
-                vec![srow("고치기 최대 횟수", None, vec![self.stepper("o-rounds", o.max_fix_rounds.to_string(), rounds(-1), rounds(1), cx)])],
-            ),
-            self.settings_card(
-                Some("단톡방"),
-                vec![
-                    srow("AI들의 대화", Some("OpenCode가 연결됐을 때만".into()), vec![self.sswitch("orchestration", "progress_chat", o.progress_chat, cx)]),
-                    srow("대사 모델", None, vec![field(chat)]),
-                ],
-            ),
-            self.settings_card(
-                Some("오케스트레이션 표시"),
-                vec![
-                    srow("어떤 AI가 언제 일했는지 보이기", Some("펼친 사이드바 아래쪽".into()), vec![self.sswitch("orchestration", "show_tracks", o.show_tracks, cx)]),
-                    srow("모양", None, vec![self.sseg("o-tracks", "orchestration", "tracks_style", o.tracks_style.clone(), &[("today", "오늘 + 최근 15분"), ("one", "한 줄로 모으기")], cx)]),
-                ],
-            ),
-        ]
-    }
-
     /// (open, section, the shortcut-recording message). For smokes.
     pub fn settings_state(&self) -> (bool, String, Option<String>) {
         match self.settings_win.as_ref() {
@@ -862,8 +825,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The Astra model field (smokes type into it).
-    pub fn settings_astra_field(&self) -> Option<Entity<TextInput>> {
-        self.field_input(Field::Astra)
+    /// The reviewer's model field (smokes type into it).
+    pub fn settings_model_field(&self) -> Option<Entity<TextInput>> {
+        self.field_input(Field::Model("review_model"))
     }
 }

@@ -51,7 +51,7 @@ pub(super) fn account_list() -> Result<Vec<Account>, String> {
 
 /// A non-default account gets the default folder's shared setup (settings, skills…; never sign-in files) before a
 /// tool starts in it (mine: at spawn and when picked for open tabs).
-fn provision(a: &Account) {
+pub(super) fn provision(a: &Account) {
     if a.is_default || !accounts_real() {
         return;
     }

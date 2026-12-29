@@ -134,6 +134,8 @@ pub fn start(ws: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
                 "talk" => talk_smoke(cx, &ws, &e).await,
                 #[cfg(not(feature = "company"))]
                 "tracks" => tracks_smoke(cx, &ws, id, &e).await,
+                #[cfg(not(feature = "company"))]
+                "orchestration" => orchestration_smoke(cx, &ws, &e).await,
                 // This PC's own sessions, for a picture (reads today's part of their logs).
                 #[cfg(not(feature = "company"))]
                 "look-tracks-settings" => {
@@ -923,6 +925,69 @@ fn tracks_setting(v: serde_json::Value) {
     smoke::check(nook::config::patch_section(&nook::config::path(), "orchestration", v.as_object().unwrap()).is_ok(), format!("not saved: {v}"));
 }
 
+/// The orchestration settings: Claude Code is handed them only once a click says so (one line in its settings.json, in
+/// a made-up home), what it is handed and the sidebar's rows follow each choice, and a hook of the user's own is
+/// neither doubled nor touched.
+#[cfg(not(feature = "company"))]
+async fn orchestration_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
+    use nook::orchestration::{ARG, Link};
+    use serde_json::json;
+    if nook::paths::env("FAKE_CLAUDE_SESSIONS").is_none() {
+        return smoke::check(false, "the orchestration smoke needs its fake home (regress.ps1)");
+    }
+    prompt(cx, e).await;
+    let file = nook::accounts::Vendor::Claude.default_dir().join("settings.json");
+    let text = || std::fs::read_to_string(&file).unwrap_or_default();
+    let before = "{\n  \"model\": \"opus\"\n}\n";
+    std::fs::write(&file, before).unwrap();
+    act(cx, ws, |w, win, cx| w.run(Action::ToggleTracks, win, cx));
+    act(cx, ws, |w, win, cx| w.open_settings(Some("orchestration"), win, cx));
+    let link = |cx: &Cx| read(cx, ws, |w| w.orch_state()).flatten();
+    let rows = |cx: &Cx| read(cx, ws, |w| w.tracks_state().1).flatten().map_or(vec![], |v| v.rows.iter().map(|r| format!("{} {}", r.name, r.say).trim().to_string()).chain(v.jev.then(|| "Jev".to_string())).collect::<Vec<_>>());
+    // What Claude Code would be told, asked as it asks.
+    let told = || {
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).arg(ARG).env("MINE_SETTINGS", nook::config::path()).env_remove("CLAUDE_CONFIG_DIR").output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        v["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").to_string()
+    };
+    smoke::check(until(cx, 5000, || link(cx) == Some(Link::No) && rows(cx) == ["Claude"]).await, format!("before it is connected: {:?} {:?}", link(cx), rows(cx)));
+    smoke::check(text() == before, "Claude Code's settings were touched before the click");
+    act(cx, ws, |w, _, cx| w.orch_connect(true, false, cx));
+    smoke::check(until(cx, 5000, || link(cx) == Some(Link::Yes) && rows(cx) == ["Gemini 4 Neon 기획 자동", "Claude 코딩 자동", "GPT-6.3 Astra 검수 high", "Jev"]).await, format!("connected: {:?} {:?}", link(cx), rows(cx)));
+    smoke::check(text().contains(ARG) && text().contains("\"model\": \"opus\""), format!("the line: {}", text()));
+    smoke::check(told().contains("gemini-4-neon"), format!("told: {:?}", told()));
+    if nook::paths::env("NOOK_SMOKE_SHOTS").is_some() {
+        // To look at: the whole page, a windowful at a time, with a stage that has everything open.
+        act(cx, ws, |w, win, cx| {
+            win.resize(gpui::size(gpui::px(1100.), gpui::px(1000.)));
+            w.orch_show_models("plan_model", "agy", &["gemini-4-neon", "gemini-4-neon-high", "gemini-helium", "claude-opus-5-6"], cx)
+        });
+        for i in 0..4 {
+            snap(cx, ws, &format!("orchestration-{i}")).await;
+            act(cx, ws, |_, win, cx| {
+                let ev = gpui::ScrollEvent { position: gpui::point(gpui::px(650.), gpui::px(500.)), delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-640.))), ..Default::default() };
+                win.dispatch_event(gpui::PlatformInput::Scroll(ev), cx);
+            });
+        }
+    }
+    // Chosen otherwise: the rows and what is told follow.
+    tracks_setting(json!({ "plan_tool": "opencode", "plan_model": "x/kimi-k3", "plan_depth": "low", "review_mode": "never", "use_jev": false }));
+    smoke::check(until(cx, 5000, || rows(cx) == ["Claude 코딩 자동", "Kimi K3 기획 low"]).await, format!("chosen otherwise: {:?}", rows(cx)));
+    let now = told();
+    smoke::check(now.contains("x/kimi-k3#low") && !now.contains("codex exec") && !now.contains("--use-jev"), format!("told: {now}"));
+    // Taken out again: the file is what it was.
+    act(cx, ws, |w, _, cx| w.orch_connect(false, false, cx));
+    smoke::check(until(cx, 5000, || link(cx) == Some(Link::No) && rows(cx) == ["Claude"]).await && text() == before, format!("taken out: {:?} {}", link(cx), text()));
+    // A hook of the user's own: seen, told nothing twice.
+    std::fs::write(&file, r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"x mine-orchestration.ps1"}]}]}}"#).unwrap();
+    act(cx, ws, |w, win, cx| {
+        w.close_settings(win, cx);
+        w.open_settings(Some("orchestration"), win, cx)
+    });
+    smoke::check(until(cx, 5000, || link(cx) == Some(Link::Own) && rows(cx).len() == 5).await && told().is_empty(), format!("the user's own hook: {:?} {:?} {:?}", link(cx), rows(cx), told()));
+    snap(cx, ws, "orchestration-own").await;
+}
+
 /// The orchestration tracks: two Claude Code sessions side by side in one tab, each pane's own shown as the focus
 /// moves (Alt+arrows, a click's focus), every session's together at home, and the switch.
 #[cfg(not(feature = "company"))]
@@ -951,7 +1016,10 @@ async fn tracks_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, shell: PaneId, e:
     smoke::check(until(cx, 10000, || logs().len() == 2).await, format!("two session logs: {:?}", logs().len()));
     let state = |cx: &Cx| read(cx, ws, |w| w.tracks_state()).unwrap_or_default();
     let of = |cx: &Cx, id: &str| state(cx).0.as_deref() == Some(id);
-    let bars = |v: &Option<View>| -> Vec<usize> { v.as_ref().map_or(vec![], |v| v.rows.iter().map(|r| r.bars.len()).collect()) };
+    // Only who worked has a row here (Claude Code is not handed the settings in this home).
+    let bars = |v: &Option<View>| -> Vec<usize> {
+        v.as_ref().map_or(vec![], |v| [Who::Gemini, Who::Claude, Who::Gpt, Who::Open].iter().map(|w| v.rows.iter().find(|r| r.who == *w).map_or(0, |r| r.bars.len())).collect())
+    };
     let ids: Vec<String> = logs().iter().map(|l| l.file_stem().unwrap().to_string_lossy().into_owned()).collect();
     // Which log is whose: said by the focused pane's session.
     let known = until(cx, 10000, || state(cx).0.is_some_and(|s| ids.contains(&s))).await;
@@ -3351,21 +3419,21 @@ async fn settings_win(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) 
         wait(cx, 100).await;
         return smoke::check(!st(cx).0, "Esc did not close the window");
     }
-    // Astra's model: typed and saved with Enter; then typing undone with Esc, the window still open.
+    // The reviewer's model: typed and saved with Enter; then typing undone with Esc, the window still open.
     act(cx, ws, |w, _, cx| w.settings_test(Some("orchestration"), None, cx));
     wait(cx, 100).await;
-    let Some(field) = read(cx, ws, |w| w.settings_astra_field()).flatten() else { return smoke::check(false, "no Astra field") };
+    let Some(field) = read(cx, ws, |w| w.settings_model_field()).flatten() else { return smoke::check(false, "no model field") };
     on(cx, &field, |i, w, cx| i.focus_all(w, cx));
     commit(cx, &field, "gpt-test-model");
     key(cx, "enter", false);
     wait(cx, 300).await;
-    smoke::check(file().contains("astra_model = \"gpt-test-model\""), format!("astra_model not saved: {}", file()));
+    smoke::check(file().contains("review_model = \"gpt-test-model\""), format!("review_model not saved: {}", file()));
     on(cx, &field, |i, w, cx| i.focus_all(w, cx));
     commit(cx, &field, "typo");
     key(cx, "escape", false);
     wait(cx, 100).await;
     let text = on(cx, &field, |i, _, _| i.text().to_string()).unwrap_or_default();
-    smoke::check(text == "gpt-test-model" && st(cx).0 && file().contains("astra_model = \"gpt-test-model\""), format!("Esc in the field: text {text:?}, open {}", st(cx).0));
+    smoke::check(text == "gpt-test-model" && st(cx).0 && file().contains("review_model = \"gpt-test-model\""), format!("Esc in the field: text {text:?}, open {}", st(cx).0));
     key(cx, "escape", false);
     wait(cx, 100).await;
     smoke::check(!st(cx).0, "the second Esc did not close the window");

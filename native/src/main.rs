@@ -85,6 +85,13 @@ fn data_arg_ok(d: &str) -> bool {
 }
 
 fn main() {
+    // Asked by Claude Code for the rules of the settings (nook::orchestration): printed, and that is all.
+    if std::env::args_os().nth(1).is_some_and(|a| a == nook::orchestration::ARG) {
+        if let Some(rules) = Some(()).filter(|_| !COMPANY).and_then(|_| nook::orchestration::hook_output()) {
+            let _ = std::io::stdout().write_all(rules.as_bytes());
+        }
+        return;
+    }
     STARTED.get_or_init(Instant::now);
     LOG.get_or_init(|| arg("log"));
     // A panic (a smoke step that went wrong) is in nook.log, not lost with the hidden console.

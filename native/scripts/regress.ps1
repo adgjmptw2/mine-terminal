@@ -25,9 +25,9 @@ if ((Test-Path $ttf) -and -not (Test-Path (Join-Path $fontDir 'PretendardVariabl
 }
 # branch: the smoke makes its own repository under NOOK_SMOKE_BRANCH_ROOT, outside this one (whose .git
 # would answer).
-$all = 'echo', 'ime', 'latency', 'flood', 'exit', 'tabs', 'procmon', 'programs', 'branch', 'churn', 'stream', 'mem', 'ui', 'links', 'settings', 'workspaces-a', 'workspaces-b', 'agents', 'agent-fail', 'accounts', 'switch', 'shell-agent', 'chips', 'resets', 'themes', 'wallpaper', 'pane-look', 'palette', 'settings-win', 'shots', 'chat', 'pipeline', 'talk', 'tracks'
+$all = 'echo', 'ime', 'latency', 'flood', 'exit', 'tabs', 'procmon', 'programs', 'branch', 'churn', 'stream', 'mem', 'ui', 'links', 'settings', 'workspaces-a', 'workspaces-b', 'agents', 'agent-fail', 'accounts', 'switch', 'shell-agent', 'chips', 'resets', 'themes', 'wallpaper', 'pane-look', 'palette', 'settings-win', 'shots', 'chat', 'pipeline', 'talk', 'tracks', 'orchestration'
 # The company build has no resets, shots or pipeline smokes; its own "company" checks what it leaves out.
-if ($Company) { $all = @($all | Where-Object { $_ -notin 'resets', 'shots', 'pipeline', 'talk', 'tracks' }) + 'company' }
+if ($Company) { $all = @($all | Where-Object { $_ -notin 'resets', 'shots', 'pipeline', 'talk', 'tracks', 'orchestration' }) + 'company' }
 # workspaces-a saves, workspaces-b starts again on the same data folder and checks what came back; the folder
 # "picked" for a new workspace is a test folder outside this repository.
 $outside = Join-Path ([IO.Path]::GetTempPath()) 'mine-native-smoke'
@@ -137,7 +137,8 @@ foreach ($n in $all) {
   }
   # talk: a fake home whose Claude tab keeps a session note and a log, and a fake OpenCode (never the real one).
   # tracks: the same fake home, for the logs of two Claude sessions.
-  if ($n -in 'talk', 'tracks') {
+  # orchestration: the same, for its Claude Code settings; the tools it is told are there.
+  if ($n -in 'talk', 'tracks', 'orchestration') {
     $fake = Join-Path $base "$n-env"
     if (Test-Path $fake) { Remove-Item $fake -Recurse -Force }
     New-Item -ItemType Directory -Force (Join-Path $fake 'home\.claude'), (Join-Path $fake 'home\.codex'), (Join-Path $fake 'headroom') | Out-Null
@@ -145,6 +146,7 @@ foreach ($n in $all) {
     $envs.FAKE_CLAUDE_SESSIONS = $fake; $envs.NOOK_SMOKE_CLAUDE_EXE = 'node.exe'
     $envs.NOOK_PIPELINE_EVENTS = Join-Path $base "$n-events.jsonl"
     Remove-Item $envs.NOOK_PIPELINE_EVENTS -ErrorAction SilentlyContinue
+    if ($n -eq 'orchestration') { $envs.NOOK_SMOKE_TOOLS = 'codex,agy,opencode,headroom,jev' }
     $envs.NOOK_SMOKE_TALK = "node $root\tests\fixtures\fake-opencode.mjs"
     $envs.FAKE_OPENCODE_STATE = Join-Path $fake 'state.txt'; $envs.FAKE_OPENCODE_LOG = Join-Path $fake 'calls.jsonl'
   }

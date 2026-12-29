@@ -352,6 +352,28 @@ pub fn patch_section(
     }
     to_table(&mut doc, section);
     let table = doc[section].as_table_mut().ok_or("table")?;
+    let named = |names: &[&str]| section == "orchestration" && values.keys().any(|k| names.contains(&k.as_str()));
+    if named(&REVIEW_NEW) {
+        // The first of the reviewer's new names in a file with the earlier ones: all of them, so that no part of the
+        // reviewer is read from one and the rest from the other.
+        let now = toml::Table::try_from(parse(&text, None).config.orchestration).unwrap_or_default();
+        for k in REVIEW_NEW.iter().filter(|k| !values.contains_key(**k)) {
+            if let Some(v) = now.get(*k).and_then(|v| v.as_str()).filter(|_| !table.contains_key(k)) {
+                table.insert(k, toml_edit::Item::Value(v.into()));
+            }
+        }
+    } else if named(&REVIEW_OLD) {
+        // Saved by a window that knows only the earlier names: those count, the ones it does not name as they were.
+        let now = toml::Table::try_from(parse(&text, None).config.orchestration).unwrap_or_default();
+        for k in REVIEW_OLD.iter().filter(|k| !values.contains_key(**k)) {
+            if let Some(v) = now.get(*k).and_then(|v| v.as_str()) {
+                set_value(table, k, v.into());
+            }
+        }
+        for k in REVIEW_NEW {
+            table.remove(k);
+        }
+    }
     for (key, v) in values {
         if !known.contains(key) {
             return Err(format!("모르는 설정: {section}.{key}"));
@@ -371,6 +393,16 @@ pub fn patch_section(
         };
         set_value(table, key, value);
     }
+    if named(&REVIEW_NEW) {
+        // The earlier names, where the file has them, go along (scripts read those).
+        let now = toml::Table::try_from(parse(&doc.to_string(), None).config.orchestration).unwrap_or_default();
+        let table = doc[section].as_table_mut().ok_or("table")?;
+        for k in REVIEW_OLD {
+            if let Some(v) = now.get(k).and_then(|v| v.as_str()).filter(|_| table.contains_key(k)) {
+                set_value(table, k, v.into());
+            }
+        }
+    }
     let new_text = doc.to_string();
     let before = parse(&text, None).warnings;
     if let Some(w) = parse(&new_text, None).warnings.into_iter().find(|w| !before.contains(w)) {
@@ -379,32 +411,54 @@ pub fn patch_section(
     write_atomic(file, &new_text, fresh)
 }
 
-/// Who plans, codes and reviews in the dev pipeline, and how hard (Settings → 오케스트레이션, user 12/13). mine only
-/// stores it for the user's own scripts and hooks (they find this file by `MINE_SETTINGS`), but for the group chat's
-/// two: `progress_chat` and `chat_model` are mine-native's own (its `talk`).
-/// The defaults are the flow as it ran before, with the user's "no Carbon, review with Astra 6.3 only" (review is
-/// Astra, not Jev's pick; "auto" is a choice). Read leniently, value by value (`orchestration_from`): a wrong type in
-/// this section must not cost the rest of the file (Astra 12/13).
+/// Who plans, codes and reviews when Claude Code works in a tab, with which model and how deep (Settings →
+/// 오케스트레이션). `orchestration` makes the rules Claude Code is handed out of these; a hook or script of the user's
+/// own may read this file as well (it finds it by `MINE_SETTINGS`). `progress_chat` and `chat_model` are the group
+/// chat's (mine-native's `talk`), `show_tracks` and `tracks_style` its sidebar's.
+/// The defaults are the flow as it ran before there was a choice. Read leniently, value by value
+/// (`orchestration_from`): a wrong type in this section must not cost the rest of the file (Astra 12/13).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Orchestration {
-    /// "auto" (Jev and the rules decide), "always", "never".
+    /// "auto" (Jev, or Claude by the job's size), "always", "never".
     pub plan_mode: String,
-    /// "auto", "high", "xhigh".
+    /// One of [`TOOLS`]; a model of it ("": the tool's own choice); one of [`EFFORTS`].
+    pub plan_tool: String,
+    pub plan_model: String,
     pub plan_depth: String,
-    /// "auto" (small jobs to Sonnet) or "opus".
+    /// "auto" (small jobs to Sonnet) or one of [`CLAUDE_MODELS`].
     pub coder: String,
-    /// "auto", "high", "xhigh".
     pub code_effort: String,
-    /// "auto", "astra", "astra+neon", "neon".
-    pub review: String,
-    /// When review is "auto": trivial changes may go to Carbon.
+    /// "always", "auto", "never".
+    pub review_mode: String,
+    pub review_tool: String,
+    pub review_model: String,
+    pub review_effort: String,
+    /// A second reviewer beside the first: "none" or a tool.
+    pub review2_tool: String,
+    pub review2_model: String,
+    pub review2_effort: String,
+    /// Looks at what changed as the one who uses it would: "none" or a tool.
+    pub critic_tool: String,
+    pub critic_model: String,
+    pub critic_effort: String,
+    /// When `review_mode` is "auto": trivial changes may go to a light model (Carbon).
     pub allow_carbon: bool,
-    pub astra_model: String,
-    /// "high" or "xhigh".
-    pub astra_effort: String,
     /// 1-3; the other safety rules stay as they are.
     pub max_fix_rounds: u32,
+    /// What is "auto" is Jev's to decide (it needs Headroom and an OPENCODE_API_KEY); how deep where it is not sure.
+    pub use_jev: bool,
+    pub jev_unsure: String,
+    /// From how many percent on a tool is left alone, and what then: "other" tool, "claude", "ask".
+    pub max_weekly: u32,
+    pub max_weekly_codex: u32,
+    pub max_five_hour: u32,
+    pub over_limit: String,
+    /// The reviewer's earlier names ("auto", "astra", "astra+neon", "neon"; its model and effort): read where the new
+    /// ones are missing, and kept in step with them for the scripts that read these.
+    pub review: String,
+    pub astra_model: String,
+    pub astra_effort: String,
     /// The AIs talk in the group chat while they work (when OpenCode is connected).
     pub progress_chat: bool,
     /// The OpenCode model that writes their lines ("provider/model"); "": mine picks a small one.
@@ -417,33 +471,86 @@ pub struct Orchestration {
 
 impl Default for Orchestration {
     fn default() -> Self {
+        let s = String::from;
         Orchestration {
-            plan_mode: "auto".into(),
-            plan_depth: "auto".into(),
-            coder: "auto".into(),
-            code_effort: "auto".into(),
-            review: "astra".into(),
+            plan_mode: s("auto"),
+            plan_tool: s("agy"),
+            plan_model: s(NEON),
+            plan_depth: s("auto"),
+            coder: s("auto"),
+            code_effort: s("auto"),
+            review_mode: s("always"),
+            review_tool: s("codex"),
+            review_model: s(ASTRA),
+            review_effort: s("high"),
+            review2_tool: s("none"),
+            review2_model: String::new(),
+            review2_effort: s("high"),
+            critic_tool: s("none"),
+            critic_model: String::new(),
+            critic_effort: s("auto"),
             allow_carbon: false,
-            astra_model: "gpt-6.3-astra".into(),
-            astra_effort: "high".into(),
             max_fix_rounds: 2,
+            use_jev: true,
+            jev_unsure: s("xhigh"),
+            max_weekly: 70,
+            max_weekly_codex: 90,
+            max_five_hour: 85,
+            over_limit: s("other"),
+            review: s("astra"),
+            astra_model: s(ASTRA),
+            astra_effort: s("high"),
             progress_chat: true,
             chat_model: String::new(),
             show_tracks: false,
-            tracks_style: "today".into(),
+            tracks_style: s("today"),
         }
     }
 }
 
-const ORCH_CHOICES: [(&str, &[&str]); 7] = [
+const NEON: &str = "gemini-4-neon";
+const ASTRA: &str = "gpt-6.3-astra";
+pub const TOOLS: [&str; 4] = ["claude", "codex", "agy", "opencode"];
+pub const CLAUDE_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+pub const EFFORTS: [&str; 6] = ["auto", "low", "medium", "high", "xhigh", "max"];
+const TOOLS_OR_NONE: [&str; 5] = ["none", "claude", "codex", "agy", "opencode"];
+
+const ORCH_CHOICES: [(&str, &[&str]); 17] = [
     ("plan_mode", &["auto", "always", "never"]),
-    ("plan_depth", &["auto", "high", "xhigh"]),
-    ("coder", &["auto", "opus"]),
-    ("code_effort", &["auto", "high", "xhigh"]),
+    ("plan_tool", &TOOLS),
+    ("plan_depth", &EFFORTS),
+    ("coder", &["auto", "opus", "sonnet", "haiku", "fable"]),
+    ("code_effort", &EFFORTS),
+    ("review_mode", &["always", "auto", "never"]),
+    ("review_tool", &TOOLS),
+    ("review_effort", &EFFORTS),
+    ("review2_tool", &TOOLS_OR_NONE),
+    ("review2_effort", &EFFORTS),
+    ("critic_tool", &TOOLS_OR_NONE),
+    ("critic_effort", &EFFORTS),
+    ("jev_unsure", &["low", "medium", "high", "xhigh", "max"]),
+    ("over_limit", &["other", "claude", "ask"]),
     ("review", &["auto", "astra", "astra+neon", "neon"]),
-    ("astra_effort", &["high", "xhigh"]),
+    ("astra_effort", &["low", "medium", "high", "xhigh", "max"]),
     ("tracks_style", &["today", "one"]),
 ];
+/// Whole numbers and what they may be.
+const ORCH_NUMBERS: [(&str, std::ops::RangeInclusive<i64>); 4] = [("max_fix_rounds", 1..=3), ("max_weekly", 10..=100), ("max_weekly_codex", 10..=100), ("max_five_hour", 10..=100)];
+/// A stage's tool and its model.
+const ORCH_MODELS: [(&str, &str); 4] = [("plan_tool", "plan_model"), ("review_tool", "review_model"), ("review2_tool", "review2_model"), ("critic_tool", "critic_model")];
+/// The reviewer's names, now and earlier.
+const REVIEW_NEW: [&str; 7] = ["review_mode", "review_tool", "review_model", "review_effort", "review2_tool", "review2_model", "review2_effort"];
+const REVIEW_OLD: [&str; 3] = ["review", "astra_model", "astra_effort"];
+
+/// The model a tool begins with when it is chosen.
+pub fn default_model(tool: &str) -> &'static str {
+    match tool {
+        "claude" => "opus",
+        "codex" => ASTRA,
+        "agy" => NEON,
+        _ => "",
+    }
+}
 
 /// An OpenCode model's name as the group chat may use it (it goes on a command line): "" or "provider/model", ASCII
 /// letters, digits and . _ : / # - only, 100 at most.
@@ -456,26 +563,39 @@ pub fn chat_model_ok(m: &str) -> bool {
 }
 
 /// A model name the pipeline may pass on: no control characters, then trimmed, 1-64 of A-Z a-z 0-9 . _ : -
-/// (scripts that read it apply the same rule).
+/// (scripts that read it apply the same rule), and no "-" first (it would be an option).
 fn astra_model_ok(m: &str) -> Option<String> {
     if m.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
         return None;
     }
     let t = m.trim();
-    (!t.is_empty() && t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))).then(|| t.to_string())
+    let first = t.starts_with(|c: char| c.is_ascii_alphanumeric());
+    (first && t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))).then(|| t.to_string())
+}
+
+/// `model` may be asked of `tool` ("": the tool chooses): it goes into commands Claude Code runs.
+pub fn model_ok(tool: &str, model: &str) -> bool {
+    model.is_empty()
+        || match tool {
+            "claude" => CLAUDE_MODELS.contains(&model),
+            "codex" | "agy" => astra_model_ok(model).is_some_and(|m| m == model),
+            "opencode" => chat_model_ok(model),
+            _ => false,
+        }
 }
 
 /// One value the settings window wants to save, checked on its own (a warning the file already had must not let a
 /// second bad value through).
 fn check_orchestration_value(key: &str, v: &serde_json::Value) -> Result<(), String> {
     let ok = match key {
-        "allow_carbon" | "progress_chat" | "show_tracks" => v.is_boolean(),
-        "max_fix_rounds" => v.as_i64().is_some_and(|n| (1..=3).contains(&n)),
+        "allow_carbon" | "progress_chat" | "show_tracks" | "use_jev" => v.is_boolean(),
         "astra_model" => v.as_str().and_then(astra_model_ok).is_some(),
         "chat_model" => v.as_str().is_some_and(chat_model_ok),
-        k => match ORCH_CHOICES.iter().find(|(n, _)| *n == k) {
-            Some((_, choices)) => v.as_str().is_some_and(|s| choices.contains(&s)),
-            None => return Err(format!("모르는 설정: orchestration.{key}")),
+        k if ORCH_MODELS.iter().any(|(_, m)| *m == k) => v.as_str().is_some_and(|m| TOOLS.iter().any(|t| model_ok(t, m))),
+        k => match (ORCH_CHOICES.iter().find(|(n, _)| *n == k), ORCH_NUMBERS.iter().find(|(n, _)| *n == k)) {
+            (Some((_, choices)), _) => v.as_str().is_some_and(|s| choices.contains(&s)),
+            (_, Some((_, range))) => v.as_i64().is_some_and(|n| range.contains(&n)),
+            _ => return Err(format!("모르는 설정: orchestration.{key}")),
         },
     };
     if ok { Ok(()) } else { Err(format!("orchestration.{key}: 쓸 수 없는 값")) }
@@ -483,91 +603,132 @@ fn check_orchestration_value(key: &str, v: &serde_json::Value) -> Result<(), Str
 
 /// The [orchestration] table, value by value: a missing or wrongly typed value is the default (with a warning).
 fn orchestration_from(t: Option<&toml::Value>, warnings: &mut Vec<String>) -> Orchestration {
-    let mut o = Orchestration::default();
-    let Some(toml::Value::Table(t)) = t else {
-        if t.is_some() {
+    let none = toml::Table::new();
+    let t = match t {
+        Some(toml::Value::Table(t)) => t,
+        Some(_) => {
             warnings.push("orchestration: 표여야 함".into());
+            &none
         }
-        return o;
+        None => &none,
     };
-    let known = toml::Table::try_from(Orchestration::default()).unwrap_or_default();
+    let mut all = toml::Table::try_from(Orchestration::default()).unwrap_or_default();
     for (k, v) in t {
-        if !known.contains_key(k) {
-            warnings.push(format!("모르는 설정: orchestration.{k}"));
-            continue;
-        }
-        let typed = match (k.as_str(), v) {
-            ("allow_carbon", toml::Value::Boolean(b)) => {
-                o.allow_carbon = *b;
-                true
+        match all.get(k) {
+            None => warnings.push(format!("모르는 설정: orchestration.{k}")),
+            Some(d) if d.same_type(v) => {
+                let v = match v {
+                    toml::Value::String(s) if k.ends_with("_model") && !s.chars().any(char::is_control) => s.trim().into(),
+                    // Below what the field holds is as wrong as any other number out of its range.
+                    toml::Value::Integer(n) => u32::try_from(*n).unwrap_or(0).into(),
+                    v => v.clone(),
+                };
+                all.insert(k.clone(), v);
             }
-            ("progress_chat", toml::Value::Boolean(b)) => {
-                o.progress_chat = *b;
-                true
-            }
-            ("show_tracks", toml::Value::Boolean(b)) => {
-                o.show_tracks = *b;
-                true
-            }
-            ("max_fix_rounds", toml::Value::Integer(n)) => {
-                o.max_fix_rounds = u32::try_from(*n).unwrap_or(0);
-                true
-            }
-            (k, toml::Value::String(s)) => {
-                match k {
-                    "plan_mode" => o.plan_mode = s.clone(),
-                    "plan_depth" => o.plan_depth = s.clone(),
-                    "coder" => o.coder = s.clone(),
-                    "code_effort" => o.code_effort = s.clone(),
-                    "review" => o.review = s.clone(),
-                    "astra_model" => o.astra_model = s.clone(),
-                    "chat_model" => o.chat_model = s.trim().to_string(),
-                    "astra_effort" => o.astra_effort = s.clone(),
-                    "tracks_style" => o.tracks_style = s.clone(),
-                    _ => {}
-                }
-                !matches!(k, "allow_carbon" | "progress_chat" | "show_tracks" | "max_fix_rounds")
-            }
-            _ => false,
-        };
-        if !typed {
-            warnings.push(format!("orchestration.{k}: 형식이 맞지 않아 기본값"));
+            Some(_) => warnings.push(format!("orchestration.{k}: 형식이 맞지 않아 기본값")),
         }
     }
-    validate_orchestration(&mut o, warnings);
+    let mut o: Orchestration = all.try_into().unwrap_or_default();
+    validate_orchestration(&mut o, &|k| t.contains_key(k), warnings);
     o
 }
 
-/// Puts back the default of each orchestration value that is not one of its choices.
-pub fn validate_orchestration(o: &mut Orchestration, warnings: &mut Vec<String>) {
+/// Puts back the default of each value that is not one of its choices, and fills in the reviewer from its earlier
+/// names where the file (`has`) has no new ones.
+fn validate_orchestration(o: &mut Orchestration, has: &dyn Fn(&str) -> bool, warnings: &mut Vec<String>) {
     let d = Orchestration::default();
-    let mut pick = |name: &str, v: &mut String, choices: &[&str], def: &str| {
-        if !choices.contains(&v.as_str()) {
+    let mut all = toml::Table::try_from(&*o).unwrap_or_default();
+    let usual = toml::Table::try_from(&d).unwrap_or_default();
+    for (name, choices) in &ORCH_CHOICES {
+        if !all.get(*name).and_then(|v| v.as_str()).is_some_and(|v| choices.contains(&v)) {
             warnings.push(format!("orchestration.{name}: {} 중 하나여야 함", choices.join("·")));
-            *v = def.to_string();
+            all.insert(name.to_string(), usual[*name].clone());
         }
-    };
-    pick("plan_mode", &mut o.plan_mode, &["auto", "always", "never"], &d.plan_mode);
-    pick("plan_depth", &mut o.plan_depth, &["auto", "high", "xhigh"], &d.plan_depth);
-    pick("coder", &mut o.coder, &["auto", "opus"], &d.coder);
-    pick("code_effort", &mut o.code_effort, &["auto", "high", "xhigh"], &d.code_effort);
-    pick("review", &mut o.review, &["auto", "astra", "astra+neon", "neon"], &d.review);
-    pick("astra_effort", &mut o.astra_effort, &["high", "xhigh"], &d.astra_effort);
-    pick("tracks_style", &mut o.tracks_style, &["today", "one"], &d.tracks_style);
+    }
+    for (name, range) in &ORCH_NUMBERS {
+        if !all.get(*name).and_then(|v| v.as_integer()).is_some_and(|n| range.contains(&n)) {
+            warnings.push(format!("orchestration.{name}: {}~{}", range.start(), range.end()));
+            all.insert(name.to_string(), usual[*name].clone());
+        }
+    }
+    *o = all.try_into().unwrap_or_default();
     match astra_model_ok(&o.astra_model) {
         Some(m) => o.astra_model = m,
         None => {
             warnings.push("orchestration.astra_model: 영문·숫자·._:- 64자까지".into());
-            o.astra_model = d.astra_model;
+            o.astra_model = d.astra_model.clone();
         }
     }
     if !chat_model_ok(&o.chat_model) {
         warnings.push("orchestration.chat_model: \"\"이거나 \"제공자/모델\"".into());
-        o.chat_model = d.chat_model;
+        o.chat_model = d.chat_model.clone();
     }
-    if !(1..=3).contains(&o.max_fix_rounds) {
-        warnings.push("orchestration.max_fix_rounds: 1~3".into());
-        o.max_fix_rounds = d.max_fix_rounds;
+    // The earlier names' meaning.
+    let (old_mode, old_tool, old_model, old_effort) = match o.review.as_str() {
+        "neon" => ("always", "agy", NEON.to_string(), d.review_effort.clone()),
+        "auto" => ("auto", "codex", o.astra_model.clone(), o.astra_effort.clone()),
+        _ => ("always", "codex", o.astra_model.clone(), o.astra_effort.clone()),
+    };
+    let second = if o.review == "astra+neon" { "agy" } else { "none" };
+    if !has("review_mode") {
+        o.review_mode = old_mode.into();
+    }
+    if !has("review_tool") {
+        o.review_tool = old_tool.into();
+    }
+    if !has("review_effort") {
+        o.review_effort = old_effort;
+    }
+    if !has("review2_tool") {
+        o.review2_tool = second.into();
+    }
+    // A model stands with its tool: one that is not said is the earlier one, or what the tool begins with.
+    if !has("review_model") {
+        o.review_model = if o.review_tool == old_tool { old_model } else { default_model(&o.review_tool).into() };
+    }
+    for (has, tool, model) in [
+        (has("plan_model"), &o.plan_tool, &mut o.plan_model),
+        (has("review2_model"), &o.review2_tool, &mut o.review2_model),
+        (has("critic_model"), &o.critic_tool, &mut o.critic_model),
+    ] {
+        if !has {
+            *model = default_model(tool).into();
+        }
+    }
+    for (name, tool, model) in
+        [("plan_model", &o.plan_tool, &mut o.plan_model), ("review_model", &o.review_tool, &mut o.review_model), ("review2_model", &o.review2_tool, &mut o.review2_model), ("critic_model", &o.critic_tool, &mut o.critic_model)]
+    {
+        if tool == "none" {
+            model.clear();
+        } else if !model_ok(tool, model) {
+            warnings.push(format!("orchestration.{name}: {tool}에 쓸 수 없는 모델 이름"));
+            *model = default_model(tool).into();
+        }
+    }
+    o.keep_old_names();
+}
+
+impl Orchestration {
+    /// The earlier names say what the new ones do, as far as they can.
+    fn keep_old_names(&mut self) {
+        let old = match (self.review_mode.as_str(), self.review_tool.as_str(), self.review2_tool.as_str()) {
+            ("auto", "codex", "none") => Some("auto"),
+            ("always", "codex", "none") => Some("astra"),
+            ("always", "codex", "agy") => Some("astra+neon"),
+            ("always", "agy", "none") => Some("neon"),
+            _ => None,
+        };
+        if let Some(old) = old {
+            self.review = old.into();
+        }
+        if self.review_tool == "codex" {
+            if !self.review_model.is_empty() {
+                self.astra_model = self.review_model.clone();
+            }
+            if self.review_effort != "auto" {
+                self.astra_effort = self.review_effort.clone();
+            }
+        }
     }
 }
 
@@ -853,16 +1014,28 @@ pub fn default_file() -> String {
         s += &format!("{action} = {v}\n");
     }
     let o = Orchestration::default();
-    s += "\n# 개발 파이프라인이 따르는 설정 (설정 창 → 오케스트레이션). 기획·코딩·검수를 누가, 얼마나 깊게\n[orchestration]\n";
-    s += "# 기획: \"auto\"(Jev가 정함), \"always\", \"never\" / 깊이: \"auto\", \"high\", \"xhigh\"\n";
-    s += &format!("plan_mode = {}\nplan_depth = {}\n", toml_str(&o.plan_mode), toml_str(&o.plan_depth));
-    s += "# 코딩: \"auto\"(작은 일은 Sonnet) 또는 \"opus\" / 깊이: \"auto\", \"high\", \"xhigh\"\n";
+    s += "\n# Claude Code가 큰 일을 할 때 기획·코딩·검수를 누가, 어떤 모델로, 얼마나 깊게 (설정 창 → 오케스트레이션)\n[orchestration]\n";
+    s += "# 도구: \"claude\", \"codex\", \"agy\", \"opencode\" / 모델: \"\"이면 도구가 고름\n";
+    s += "# 추론: \"auto\"(Jev가 정함), \"low\", \"medium\", \"high\", \"xhigh\", \"max\"\n";
+    s += "# 기획: \"auto\"(큰 일만), \"always\", \"never\"\n";
+    s += &format!("plan_mode = {}\nplan_tool = {}\n", toml_str(&o.plan_mode), toml_str(&o.plan_tool));
+    s += &format!("plan_model = {}\nplan_depth = {}\n", toml_str(&o.plan_model), toml_str(&o.plan_depth));
+    s += "# 코딩: \"auto\"(작은 일은 Sonnet), \"opus\", \"sonnet\", \"haiku\", \"fable\"\n";
     s += &format!("coder = {}\ncode_effort = {}\n", toml_str(&o.coder), toml_str(&o.code_effort));
-    s += "# 검수: \"auto\", \"astra\", \"astra+neon\", \"neon\" / 자동일 때 사소한 건 Carbon에 맡길지\n";
-    s += &format!("review = {}\nallow_carbon = {}\n", toml_str(&o.review), o.allow_carbon);
-    s += &format!("astra_model = {}\nastra_effort = {}\n", toml_str(&o.astra_model), toml_str(&o.astra_effort));
-    s += "# 고치기 최대 횟수 (1~3) / 단톡방에서 AI들이 이야기할지 (OpenCode가 연결됐을 때만)\n";
-    s += &format!("max_fix_rounds = {}\nprogress_chat = {}\n", o.max_fix_rounds, o.progress_chat);
+    s += "# 검수: \"always\", \"auto\"(큰 변경만), \"never\" / 두 번째 검수(review2)와 사용자 눈으로 점검(critic)은 \"none\"이면 안 함\n";
+    s += &format!("review_mode = {}\nreview_tool = {}\n", toml_str(&o.review_mode), toml_str(&o.review_tool));
+    s += &format!("review_model = {}\nreview_effort = {}\n", toml_str(&o.review_model), toml_str(&o.review_effort));
+    s += &format!("review2_tool = {}\nreview2_model = {}\nreview2_effort = {}\n", toml_str(&o.review2_tool), toml_str(&o.review2_model), toml_str(&o.review2_effort));
+    s += &format!("critic_tool = {}\ncritic_model = {}\ncritic_effort = {}\n", toml_str(&o.critic_tool), toml_str(&o.critic_model), toml_str(&o.critic_effort));
+    s += "# 검수가 \"auto\"일 때 사소한 건 가벼운 모델(Carbon)에 맡길지 / 고치기 최대 횟수 (1~3)\n";
+    s += &format!("allow_carbon = {}\nmax_fix_rounds = {}\n", o.allow_carbon, o.max_fix_rounds);
+    s += "# \"auto\"를 Jev가 정할지 (headroom과 OPENCODE_API_KEY가 있을 때) / Jev가 못 정했을 때의 추론\n";
+    s += &format!("use_jev = {}\njev_unsure = {}\n", o.use_jev, toml_str(&o.jev_unsure));
+    s += "# 한도를 몇 % 쓰면 그 도구를 쉬게 할지 (주간, Codex 주간, 5시간) / 그때: \"other\"(다른 도구), \"claude\", \"ask\"(물어보기)\n";
+    s += &format!("max_weekly = {}\nmax_weekly_codex = {}\nmax_five_hour = {}\n", o.max_weekly, o.max_weekly_codex, o.max_five_hour);
+    s += &format!("over_limit = {}\n", toml_str(&o.over_limit));
+    s += "# 단톡방에서 AI들이 이야기할지 (OpenCode가 연결됐을 때만)\n";
+    s += &format!("progress_chat = {}\n", o.progress_chat);
     s += "# 그 말을 쓸 OpenCode 모델: \"\"이면 알아서 고름, 아니면 `opencode models`에 나온 이름\n";
     s += &format!("chat_model = {}\n", toml_str(&o.chat_model));
     s += "# 펼친 사이드바에 어떤 AI가 언제 일했는지 보일지 / 모양: \"today\"(오늘 전체와 최근 15분), \"one\"(한 줄로 모으기)\n";
@@ -1019,6 +1192,25 @@ mod tests {
         );
         assert_eq!(bad.config.orchestration, Orchestration::default());
         assert_eq!(bad.warnings.len(), 4, "{:?}", bad.warnings);
+        // The reviewer's earlier names mean what they did, and the new ones win.
+        let who = |t: &str| {
+            let l = parse(&format!("[orchestration]\n{t}"), None);
+            assert!(l.warnings.is_empty(), "{t}: {:?}", l.warnings);
+            let o = l.config.orchestration;
+            [o.review_mode, o.review_tool, o.review_model, o.review_effort, o.review2_tool, o.review2_model, o.review].join(" ")
+        };
+        assert_eq!(who(""), "always codex gpt-6.3-astra high none  astra");
+        assert_eq!(who("review = \"astra\"\nastra_model = \"gpt-7\"\nastra_effort = \"xhigh\"\n"), "always codex gpt-7 xhigh none  astra");
+        assert_eq!(who("review = \"astra+neon\"\n"), "always codex gpt-6.3-astra high agy gemini-4-neon astra+neon");
+        assert_eq!(who("review = \"neon\"\nastra_effort = \"xhigh\"\n"), "always agy gemini-4-neon high none  neon");
+        assert_eq!(who("review = \"auto\"\n"), "auto codex gpt-6.3-astra high none  auto");
+        assert_eq!(who("review = \"astra\"\nreview_tool = \"claude\"\n"), "always claude opus high none  astra");
+        assert_eq!(who("review_tool = \"opencode\"\nreview_model = \"a/b\"\nreview2_tool = \"codex\"\n"), "always opencode a/b high codex gpt-6.3-astra astra");
+        // A model goes into a command: nothing but a name, and one its tool can have.
+        for (tool, model) in [("codex", "-x"), ("codex", "a b"), ("agy", "a;b"), ("agy", "$(x)"), ("claude", "gpt-7"), ("opencode", "plain"), ("opencode", "a/b`c`"), ("codex", "a\\nb")] {
+            let l = parse(&format!("[orchestration]\nplan_tool = \"{tool}\"\nplan_model = \"{model}\"\n"), None);
+            assert_eq!((l.warnings.len(), l.config.orchestration.plan_model.as_str()), (1, default_model(tool)), "{tool} {model}");
+        }
         assert!(!Orchestration::default().show_tracks, "off until chosen");
         let t = parse("[orchestration]\nshow_tracks = true\ntracks_style = \"one\"\n", None);
         assert!(t.warnings.is_empty() && t.config.orchestration.show_tracks && t.config.orchestration.tracks_style == "one");
@@ -1037,7 +1229,29 @@ mod tests {
         let m = |j: serde_json::Value| j.as_object().unwrap().clone();
         patch_section(&f, "orchestration", &m(serde_json::json!({"allow_carbon": true, "max_fix_rounds": 3, "astra_model": "gpt-6.4-astra"}))).unwrap();
         let text = std::fs::read_to_string(&f).unwrap();
-        assert!(text.contains("# 고치기 최대 횟수"), "comments kept");
+        assert!(text.contains("# 두 번째") || text.contains("고치기 최대 횟수"), "comments kept");
+        assert_eq!(parse(&text, None).config.orchestration.review_model, "gpt-6.4-astra", "an older window's choice counts");
+        // A file from before the new names: one of them saved brings the others along, the earlier ones kept in step.
+        let old = dir.join("old.toml");
+        // The earlier window saves one of its names into a file with only the new ones: the rest stays as it was.
+        std::fs::write(&old, "[orchestration]\nreview_mode = \"auto\"\nreview_effort = \"max\"\n").unwrap();
+        patch_section(&old, "orchestration", &m(serde_json::json!({"astra_model": "gpt-7"}))).unwrap();
+        let o = parse(&std::fs::read_to_string(&old).unwrap(), None).config.orchestration;
+        assert_eq!((o.review_mode.as_str(), o.review_model.as_str(), o.review_effort.as_str()), ("auto", "gpt-7", "max"));
+        // (Also where a hand left another value under an earlier name.)
+        std::fs::write(&old, "[orchestration]\nastra_effort = \"low\"\nreview_effort = \"max\"\n").unwrap();
+        patch_section(&old, "orchestration", &m(serde_json::json!({"astra_model": "gpt-7"}))).unwrap();
+        assert_eq!(parse(&std::fs::read_to_string(&old).unwrap(), None).config.orchestration.review_effort, "max");
+        std::fs::write(&old, "[orchestration]\nreview = \"astra+neon\" # who\nastra_effort = \"xhigh\"\n").unwrap();
+        patch_section(&old, "orchestration", &m(serde_json::json!({"review2_tool": "none", "review2_model": ""}))).unwrap();
+        let t = std::fs::read_to_string(&old).unwrap();
+        assert!(t.contains("review = \"astra\" # who") && t.contains("review_effort = \"xhigh\"") && !t.contains("astra_model"), "{t}");
+        patch_section(&old, "orchestration", &m(serde_json::json!({"review_tool": "claude", "review_model": "sonnet"}))).unwrap();
+        let o = parse(&std::fs::read_to_string(&old).unwrap(), None).config.orchestration;
+        assert_eq!((o.review_tool.as_str(), o.review_model.as_str(), o.review_effort.as_str()), ("claude", "sonnet", "xhigh"));
+        assert!(patch_section(&old, "orchestration", &m(serde_json::json!({"review_tool": "opencode"}))).is_err(), "a tool without its model");
+        assert!(patch_section(&old, "orchestration", &m(serde_json::json!({"max_weekly": 5}))).is_err());
+        assert!(patch_section(&old, "orchestration", &m(serde_json::json!({"plan_model": "x; rm"}))).is_err());
         let o = parse(&text, None).config.orchestration;
         assert_eq!((o.allow_carbon, o.max_fix_rounds, o.astra_model.as_str()), (true, 3, "gpt-6.4-astra"));
         assert!(patch_section(&f, "orchestration", &m(serde_json::json!({"max_fix_rounds": 9}))).is_err());

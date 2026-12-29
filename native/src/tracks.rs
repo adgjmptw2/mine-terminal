@@ -17,6 +17,8 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::talk_model::{called, purpose, run_part, utc_ms};
+use nook::config::Orchestration;
+use nook::orchestration::{self as orch, Link, Stage, Tools};
 
 const MIN_MS: i64 = 60 * 1000;
 /// The last minutes [`Span::Split`] shows wider, and the shorter of [`Span::Recent`]'s and [`Span::Day`]'s lanes.
@@ -55,7 +57,8 @@ pub enum Who {
     Gemini,
     Claude,
     Gpt,
-    DeepSeek,
+    /// OpenCode, whichever model it runs.
+    Open,
 }
 
 /// How deep it was asked to think; `None`: the command does not say.
@@ -172,18 +175,40 @@ fn known(id: &str) -> Option<(String, Effort)> {
         "neon", "helium", "carbon", "astra", "opus", "sonnet", "haiku", "fable", "codex", "flash", "pro", "mini", "nano", "lite", "turbo", "plus", "chat", "coder", "reasoner",
         "thinking", "preview", "latest", "fast", "air",
     ];
-    static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^v?\d+(\.\d+)*[a-z]?$").unwrap());
-    let last = id.rsplit('/').next()?;
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[vkmr]?\d+(\.\d+)*[a-z]?$").unwrap());
+    // ("glm-5:free": what follows is how it is paid for.)
+    let last = &id.rsplit('/').next()?.split(':').next()?.to_ascii_lowercase();
     let mut parts = last.split('-');
     let family = parts.next()?.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     let ok = FAMILIES.contains(&family) && parts.all(|p| WORDS.contains(&p) || NUMBER.is_match(p) || Effort::of(p) != Effort::None);
     ok.then(|| model(last))
 }
 
+/// What an AI was asked for, as it is shown.
+fn role(purpose: &str, about: &str) -> &'static str {
+    match purpose {
+        _ if about.contains("점검") || about.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.eq_ignore_ascii_case("critic")) => "점검",
+        "plan" => "기획",
+        "review" => "검수",
+        _ => "도움",
+    }
+}
+
+/// A helper agent of Claude's own that plans, reviews or looks for complaints: a run of Claude's. (One that codes or
+/// looks things up is Claude at work, as it is without one.)
+fn helper(input: &Value, at: i64) -> Option<Run> {
+    let about = st(input, "description");
+    let role = role(purpose("", about), about);
+    let name = Some(st(input, "model")).filter(|m| nook::config::CLAUDE_MODELS.contains(m)).map(|m| model(m).0);
+    (role != "도움").then(|| Run { who: Who::Claude, from: at, to: None, effort: Effort::of(st(input, "effort")), role, name })
+}
+
 /// The other AIs a command starts, as runs begun at `at`.
 fn asked(command: &str, about: &str, at: i64) -> Vec<Run> {
-    static MODEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:^|\s)(?:--model|-m)[ =]+["']?([\w./:-]+)"#).unwrap());
+    static MODEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:^|\s)(?:--model|-m)[ =]+["']?([\w./:-]+)(?:#([a-z]+))?"#).unwrap());
+    // Codex's option, and agy's.
     static EFFORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"reasoning_effort\s*=\s*[\\"']*([A-Za-z]+)"#).unwrap());
+    static AGY_EFFORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\s--effort[ =]+["']?([A-Za-z]+)"#).unwrap());
     static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?im)(?:^|[\s;&|("'/\\])opencode(?:\.cmd|\.exe)?["']?\s+run\b"#).unwrap());
     static CRITIC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?im)\bpy(?:thon)?[\w.]*["']?\s[^\n]*?\bcritic\.py\b[^\n]*?\s--task\b"#).unwrap());
     // Codex under another name (`X=…\codex-x86_64….exe; "$X" exec -m gpt-…`), as one review in six is asked for.
@@ -195,24 +220,27 @@ fn asked(command: &str, about: &str, at: i64) -> Vec<Run> {
     }
     let named = |start: &[&str]| MODEL.captures_iter(&code).map(|c| c[1].to_string()).find(|m| start.iter().any(|s| m.starts_with(s)));
     let mut out = Vec::new();
+    let codex = asks.iter().any(|a| a.0 == "chatgpt");
     for (who, kind) in asks {
-        let role = match kind {
-            "plan" => "기획",
-            "review" => "검수",
-            _ => "도움",
-        };
+        let role = role(kind, about);
         let gemini = who == "gemini";
-        let (name, mut effort) = named(if gemini { &["gemini"] } else { &["gpt"] }).and_then(|m| known(&m)).unzip();
-        if !gemini && let Some(c) = EFFORT.captures(&code) {
+        // (agy runs others' models too; beside a Codex, a GPT is taken for Codex's.)
+        let model = if gemini { named(&["gemini"]).or_else(|| named(if codex { &["claude"] } else { &["claude", "gpt"] })) } else { named(&["gpt"]) };
+        let (name, mut effort) = model.and_then(|m| known(&m)).unzip();
+        if effort.is_none_or(|e| e == Effort::None)
+            && let Some(c) = if gemini { AGY_EFFORT.captures(&code) } else { EFFORT.captures(&code) }
+        {
             effort = Some(Effort::of(&c[1]));
         }
         out.push(Run { who: if gemini { Who::Gemini } else { Who::Gpt }, from: at, to: None, effort: effort.unwrap_or_default(), role, name });
     }
     let critic = CRITIC.is_match(&code);
     if critic || OPEN.is_match(&code) {
-        // Another model OpenCode runs has its own name in this row.
-        let name = MODEL.captures_iter(&code).map(|c| c[1].to_string()).filter(|m| m.contains('/')).find_map(|m| known(&m)).map(|m| m.0);
-        out.push(Run { who: Who::DeepSeek, from: at, to: None, effort: Effort::None, role: if critic { "점검" } else { "도움" }, name });
+        // Another model OpenCode runs has its own name in this row; how deep stands after it ("provider/model#high").
+        let said = MODEL.captures_iter(&code).find(|c| c[1].contains('/') && known(&c[1]).is_some());
+        let effort = said.as_ref().and_then(|c| c.get(2)).map_or(Effort::None, |e| Effort::of(e.as_str()));
+        let name = said.and_then(|c| known(&c[1])).map(|m| m.0);
+        out.push(Run { who: Who::Open, from: at, to: None, effort, role: if critic { "점검" } else { role(purpose(&code, about), about) }, name });
     }
     out
 }
@@ -382,7 +410,7 @@ impl Reader {
                 self.touch(at);
                 self.wrote = true;
                 let Some(Value::Array(parts)) = content else { return };
-                for p in parts.iter().filter(|p| st(p, "type") == "tool_use" && matches!(st(p, "name"), "Bash" | "PowerShell")) {
+                for p in parts.iter().filter(|p| st(p, "type") == "tool_use" && matches!(st(p, "name"), "Bash" | "PowerShell" | "Agent" | "Task")) {
                     self.tool(p, at);
                 }
                 if matches!(message.map_or("", |m| st(m, "stop_reason")), "end_turn" | "stop_sequence") {
@@ -401,6 +429,13 @@ impl Reader {
             return;
         }
         let background = input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
+        if matches!(st(p, "name"), "Agent" | "Task") {
+            // Without a model of its own it runs on this session's.
+            let named = |run: Run| Run { name: run.name.clone().or_else(|| self.name.clone()), ..run };
+            let run = helper(input, at).map(named);
+            self.open.extend(run.map(|run| Open { id: id.to_string(), run, background }));
+            return;
+        }
         for run in asked(command, st(input, "description"), at) {
             self.open.push(Open { id: id.to_string(), run, background });
         }
@@ -420,7 +455,7 @@ impl Reader {
             let (_, asked) = self.routes.remove(i);
             self.done.marks.extend(all.iter().find_map(|t| decision(t, asked)));
         }
-        if all.first().is_some_and(|t| t.trim_start().starts_with("Command running in background")) {
+        if all.first().map(|t| t.trim_start()).is_some_and(|t| t.starts_with("Command running in background") || t.starts_with("Async agent launched")) {
             // It goes on, and so does Claude; a notice says when it is over.
             self.open.iter_mut().filter(|o| o.id == id).for_each(|o| o.background = true);
         } else {
@@ -494,6 +529,8 @@ pub struct View {
     /// The last decision and who made it, and all of them (place, Jev's).
     pub decided: Option<(bool, String)>,
     pub marks: Vec<(f32, bool)>,
+    /// Who decides has a row.
+    pub jev: bool,
     pub rows: Vec<Row>,
 }
 
@@ -535,9 +572,88 @@ impl Axis {
     }
 }
 
+/// A part of the work the settings give to one of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub who: Who,
+    pub role: &'static str,
+    /// None: the tool chooses its model.
+    pub name: Option<String>,
+    /// `None`: left open ("자동").
+    pub effort: Effort,
+}
+
+/// Who has a part of the work, by the settings: they have a row before they have done anything.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Crew {
+    pub jobs: Vec<Job>,
+    /// Jev decides something.
+    pub jev: bool,
+    /// Every row, whoever works.
+    pub all: bool,
+    /// When the settings were last written (UTC, ms).
+    pub since: i64,
+    /// Claude Code is not handed the settings.
+    pub apart: bool,
+}
+
+impl Crew {
+    /// By the settings `o`, the tools of this PC and how Claude Code gets the rules here.
+    pub fn of(o: &Orchestration, t: &Tools, link: &Link, since: i64) -> Crew {
+        let own = *link == Link::Own;
+        if !own && *link != Link::Yes {
+            return Crew { since, apart: true, ..Crew::default() };
+        }
+        // The user's own hook does what it did before there was a choice, and uses more than the settings know.
+        let o = if own { &orch::of_own_hook(o) } else { o };
+        let jobs = orch::jobs(o, t).into_iter().map(|j| Job {
+            who: match j.tool {
+                "codex" => Who::Gpt,
+                "agy" => Who::Gemini,
+                "opencode" => Who::Open,
+                _ => Who::Claude,
+            },
+            role: match j.stage {
+                Stage::Plan => "기획",
+                Stage::Code => "코딩",
+                Stage::Review | Stage::Review2 => "검수",
+                Stage::Critic => "점검",
+            },
+            name: Some(model(j.model.split('#').next().unwrap_or("")).0).filter(|n| !n.is_empty()),
+            effort: Effort::of(&j.effort),
+        });
+        Crew { jobs: jobs.collect(), jev: own || orch::asks_jev(o, t), all: own, since, apart: false }
+    }
+
+    /// What the settings say of `who`: its model's name (None: they do not say) and what it does how deep.
+    fn say(&self, who: Who) -> Option<(Option<String>, String)> {
+        let mine: Vec<&Job> = self.jobs.iter().filter(|j| j.who == who).collect();
+        let first = mine.first()?;
+        let mut roles: Vec<&str> = Vec::new();
+        for j in &mine {
+            if !roles.contains(&j.role) {
+                roles.push(j.role);
+            }
+        }
+        // More than one model or depth: neither is said.
+        let same = |f: &dyn Fn(&Job) -> bool| mine.iter().all(|j| f(j));
+        let name = first.name.clone().filter(|_| same(&|j| j.name == first.name));
+        let deep = if !same(&|j| j.effort == first.effort) { "" } else if first.effort == Effort::None { "자동" } else { first.effort.label() };
+        Some((name, [roles.join("·").as_str(), deep].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")))
+    }
+
+    /// `last` was as the settings say now, or came after them: it is shown, else what they say.
+    fn stands(&self, last: &Run) -> bool {
+        if last.to.is_none_or(|t| t >= self.since) || last.who == Who::Claude && last.role == "코딩" || !self.jobs.iter().any(|j| j.who == last.who) {
+            return true;
+        }
+        self.jobs.iter().any(|j| j.who == last.who && j.role == last.role && (j.name.is_none() || last.name.is_none() || j.name == last.name) && (j.effort == Effort::None || j.effort == last.effort))
+    }
+}
+
 /// The tracks of `parts` (one session's, or every session's together) as of `now`; `off`: seconds the local clock is
-/// ahead of UTC.
-pub fn view<'a>(parts: impl Iterator<Item = &'a Part>, now: i64, off: i64, span: Span) -> View {
+/// ahead of UTC. A row for each that worked and each the settings give something to; Claude always has one.
+pub fn view<'a>(parts: impl Iterator<Item = &'a Part>, now: i64, off: i64, span: Span, crew: &Crew) -> View {
     // Drawn again once a minute at most while nothing happens.
     let edge = now - now.rem_euclid(MIN_MS);
     // The lane ends with the minute that runs: what begins and ends in it has its own place.
@@ -575,20 +691,27 @@ pub fn view<'a>(parts: impl Iterator<Item = &'a Part>, now: i64, off: i64, span:
             bars.push((r.who, Bar { from, to, effort: r.effort, level }));
         }
     }
-    let rows = [(Who::Gemini, "Gemini"), (Who::Claude, "Claude"), (Who::Gpt, "GPT"), (Who::DeepSeek, "DeepSeek")]
+    let rows = [(Who::Gemini, "Gemini"), (Who::Claude, "Claude"), (Who::Gpt, "GPT"), (Who::Open, "OpenCode")]
         .into_iter()
+        .filter(|(who, _)| crew.all || *who == Who::Claude || crew.jobs.iter().any(|j| j.who == *who) || runs.iter().any(|r| r.who == *who))
         .map(|(who, plain)| {
             let mine: Vec<&&Run> = runs.iter().filter(|r| r.who == who).collect();
-            // The one that began first of those still going, else the last one over.
-            let going = mine.iter().find(|r| r.to.is_none_or(|t| t > now));
-            let shown = going.or_else(|| mine.iter().max_by_key(|r| r.to));
+            // The one that began first of those still going (what Claude asked a helper of its own for before Claude
+            // itself), else the last one over, else what the settings give it.
+            let at_it = |r: &&&&Run| r.to.is_none_or(|t| t > now);
+            let going = mine.iter().filter(at_it).find(|r| who != Who::Claude || r.role != "코딩").or_else(|| mine.iter().find(|r| at_it(&r)));
+            let shown = going.or_else(|| mine.iter().max_by_key(|r| r.to).filter(|r| crew.stands(r)));
+            let given = crew.say(who).filter(|_| shown.is_none());
             let mut say = shown.map_or(String::new(), |r| [r.role, r.effort.label()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "));
+            if let Some((_, s)) = &given {
+                say.clone_from(s);
+            }
             if let Some(m) = going.map(|r| (edge - r.from) / MIN_MS).filter(|m| *m > 0) {
                 say += &if m >= 60 { format!(" {}시간 {}분", m / 60, m % 60) } else { format!(" {m}분") };
             }
             Row {
                 who,
-                name: shown.and_then(|r| r.name.clone()).unwrap_or(plain.into()),
+                name: shown.and_then(|r| r.name.clone()).or(given.and_then(|g| g.0)).unwrap_or(plain.into()),
                 say,
                 on: going.is_some(),
                 bars: bars.iter().filter(|b| b.0 == who).map(|b| b.1).collect(),
@@ -601,6 +724,7 @@ pub fn view<'a>(parts: impl Iterator<Item = &'a Part>, now: i64, off: i64, span:
         start: if span == Span::Recent { "90분 전".into() } else { format!("{}:{:02}", clock / 3600, clock % 3600 / 60) },
         decided: marks.last().map(|m| (m.jev, m.say.clone())),
         marks: marks.iter().map(|m| (axis.at(m.at), m.jev)).collect(),
+        jev: crew.all || crew.jev || !marks.is_empty(),
         rows,
     }
 }
@@ -998,12 +1122,72 @@ mod tests {
         assert!(asked("docker exec web ls -m gpt", "", 0).is_empty() && asked("grep -m 3 gpt-6 x", "", 0).is_empty());
     }
 
+    /// As it is drawn where every row is.
+    fn seen<'a>(parts: impl Iterator<Item = &'a Part>, now: i64, off: i64, span: Span) -> View {
+        view(parts, now, off, span, &Crew { all: true, ..Crew::default() })
+    }
+
+    #[test]
+    fn the_settings_say_who_has_a_row() {
+        let tools = Tools { codex: Some("codex".into()), agy: Some("agy".into()), opencode: Some("opencode".into()), headroom: Some("headroom".into()), jev_key: true };
+        let rows = |o: &Orchestration, t: &Tools, link: &Link, since: i64, p: &Part| {
+            let v = view([p].into_iter(), ms(60, 0), 32400, Span::Split, &Crew::of(o, t, link, since));
+            (v.jev, v.rows.iter().map(|r| format!("{} {}", r.name, r.say).trim().to_string()).collect::<Vec<_>>().join(" | "))
+        };
+        let (o, none) = (Orchestration::default(), Part::default());
+        assert_eq!(rows(&o, &tools, &Link::Yes, 0, &none), (true, "Gemini 4 Neon 기획 자동 | Claude 코딩 자동 | GPT-6.3 Astra 검수 high".into()));
+        // Chosen otherwise: another row, model and depth at once.
+        let other = Orchestration { plan_tool: "opencode".into(), plan_model: "x/kimi-k3".into(), plan_depth: "low".into(), review_effort: "max".into(), astra_effort: "max".into(), coder: "opus".into(), code_effort: "high".into(), ..o.clone() };
+        assert_eq!(rows(&Orchestration { plan_mode: "always".into(), ..other.clone() }, &tools, &Link::Yes, 0, &none), (false, "Opus 코딩 high | GPT-6.3 Astra 검수 max | Kimi K3 기획 low".into()));
+        // Claude alone, and nothing connected: no row for what is not there.
+        assert_eq!(rows(&o, &Tools::default(), &Link::Yes, 0, &none), (false, "Claude 기획·코딩·검수".into()));
+        assert_eq!(rows(&o, &tools, &Link::No, 0, &none), (false, "Claude".into()));
+        // The user's own hook: all of them, as before there was a choice.
+        assert_eq!(rows(&other, &tools, &Link::Own, 0, &none), (true, "Gemini 4 Neon 기획 low | Opus 코딩 high | GPT-6.3 Astra 검수 max | OpenCode".into()));
+        // Its last work stays until the settings say something else later; what works now is what is shown.
+        let run = |who, from, to: Option<i64>, role, name: &str, effort| Run { who, from: ms(from, 0), to: to.map(|t| ms(t, 0)), effort, role, name: Some(name.into()) };
+        let did = Part { runs: vec![run(Who::Gpt, 1, Some(5), "검수", "GPT-6.3 Astra", Effort::High), run(Who::Open, 2, Some(3), "도움", "Glm 5", Effort::None)], marks: vec![] };
+        let max = Orchestration { review_effort: "max".into(), ..o.clone() };
+        assert_eq!(rows(&max, &tools, &Link::Yes, ms(4, 0), &did).1, "Gemini 4 Neon 기획 자동 | Claude 코딩 자동 | GPT-6.3 Astra 검수 high | Glm 5 도움");
+        assert_eq!(rows(&max, &tools, &Link::Yes, ms(9, 0), &did).1, "Gemini 4 Neon 기획 자동 | Claude 코딩 자동 | GPT-6.3 Astra 검수 max | Glm 5 도움");
+        assert_eq!(rows(&o, &tools, &Link::Yes, ms(9, 0), &did).1.split(" | ").nth(2), Some("GPT-6.3 Astra 검수 high"), "the same as before");
+        let now = Part { runs: vec![run(Who::Gpt, 58, None, "검수", "GPT-6.3 Astra", Effort::High)], marks: vec![] };
+        assert_eq!(rows(&max, &tools, &Link::Yes, ms(59, 0), &now).1.split(" | ").nth(2), Some("GPT-6.3 Astra 검수 high 2분"));
+    }
+
+    #[test]
+    fn the_rules_commands_are_read_back() {
+        // What orchestration::rules has Claude run is what the rows are read from.
+        let a = asked("agy --model gemini-4-neon --effort xhigh --sandbox --print-timeout 9m -p \"$(cat \"q.txt\")\" </dev/null", "기획을 맡김", 0);
+        assert_eq!((a.len(), a[0].who, a[0].role, a[0].name.as_deref(), a[0].effort), (1, Who::Gemini, "기획", Some("Gemini 4 Neon"), Effort::Xhigh));
+        let a = asked("opencode run --agent plan -m \"x/kimi-k3#high\" \"$(cat \"q.txt\")\" </dev/null", "검수를 맡김", 0);
+        assert_eq!((a.len(), a[0].who, a[0].role, a[0].name.as_deref(), a[0].effort), (1, Who::Open, "검수", Some("Kimi K3"), Effort::High));
+        let a = asked("codex exec --skip-git-repo-check --sandbox read-only -c approval_policy=\"never\" -m gpt-6.3-astra -c model_reasoning_effort=max -o \"a.txt\" - < \"q.txt\"", "사용자 눈으로 점검", 0);
+        assert_eq!((a.len(), a[0].who, a[0].role, a[0].effort), (1, Who::Gpt, "점검", Effort::Max));
+        // Two in one command: each has its own.
+        let a = asked("codex exec -m gpt-6.3-astra -c model_reasoning_effort=high - < q.txt & agy --model gemini-4-neon --effort low -p \"$(cat q.txt)\"", "검수를 맡김", 0);
+        let mut both: Vec<_> = a.iter().map(|r| (r.name.as_deref().unwrap(), r.effort)).collect();
+        both.sort_by_key(|b| b.0);
+        assert_eq!(both, [("GPT-6.3 Astra", Effort::High), ("Gemini 4 Neon", Effort::Low)]);
+        let a = asked("opencode run --agent plan -m \"x/deepseek-r1:free#low\" \"$(cat q.txt)\"", "Critic pass", 0);
+        assert_eq!((a[0].role, a[0].effort, a[0].name.is_some()), ("점검", Effort::Low, true));
+        let a = asked("opencode run -m X/Kimi-K3 \"x\"", "Review critical bug", 0);
+        assert_eq!((a[0].role, a[0].name.as_deref()), ("검수", Some("Kimi K3")));
+        // A helper of Claude's own, which goes on while Claude does, too.
+        let agent = |min, id: &str, about: &str| json!({"type": "assistant", "timestamp": t(min, 0), "message": {"model": "claude-opus-5-6", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": id, "name": "Agent", "input": {"description": about, "prompt": "x", "model": "sonnet", "effort": "high"}}]}});
+        let r = read(&[user(t(0, 0), "x"), agent(1, "a", "바뀐 코드 검수"), back(t(5, 0), "a", "ok"), agent(6, "b", "Find a file"), agent(7, "c", "Plan the work"), back(t(7, 5), "c", "Async agent launched successfully.")]);
+        let p = r.part(ms(9, 0));
+        let helped: Vec<_> = p.runs.iter().filter(|r| r.role != "코딩").map(|r| (r.role, r.name.as_deref().unwrap(), r.effort, r.to)).collect();
+        assert_eq!(helped, [("검수", "Sonnet", Effort::High, Some(ms(5, 0))), ("기획", "Sonnet", Effort::High, None)]);
+        assert_eq!(seen([&p].into_iter(), ms(9, 30), 32400, Span::Split).rows.iter().find(|r| r.who == Who::Claude).unwrap().say, "기획 high 2분");
+    }
+
     #[test]
     fn opencode_and_the_critic_share_a_row() {
         let a = asked("opencode run -m opencode-go/deepseek-v4.1-flash \"hi\"", "", 0);
-        assert_eq!((a[0].who, a[0].role, a[0].name.as_deref()), (Who::DeepSeek, "도움", Some("DeepSeek v4.1 Flash")));
+        assert_eq!((a[0].who, a[0].role, a[0].name.as_deref()), (Who::Open, "도움", Some("DeepSeek v4.1 Flash")));
         let a = asked(r#"python "C:\x\critic.py" --task "a" --brief "b""#, "", 0);
-        assert_eq!((a.len(), a[0].who, a[0].role), (1, Who::DeepSeek, "점검"));
+        assert_eq!((a.len(), a[0].who, a[0].role), (1, Who::Open, "점검"));
         assert!(asked("cat critic.py", "", 0).is_empty() && asked("opencode models", "", 0).is_empty());
     }
 
@@ -1029,22 +1213,22 @@ mod tests {
         ]);
         let p = r.part(ms(83, 30));
         const KST: i64 = 32400;
-        let v = view([&p].into_iter(), ms(83, 30), KST, Span::Recent);
+        let v = seen([&p].into_iter(), ms(83, 30), KST, Span::Recent);
         let row = |v: &View, w: Who| v.rows.iter().find(|r| r.who == w).unwrap().clone();
         let gpt = row(&v, Who::Gpt);
         assert_eq!((gpt.name.as_str(), gpt.say.as_str(), gpt.on), ("GPT-6.3 Astra", "검수 xhigh 3분", true));
         assert_eq!((row(&v, Who::Gemini).say.as_str(), row(&v, Who::Gemini).on), ("기획 high", false));
-        assert_eq!((row(&v, Who::DeepSeek).name.as_str(), row(&v, Who::DeepSeek).say.as_str()), ("DeepSeek", ""));
+        assert_eq!((row(&v, Who::Open).name.as_str(), row(&v, Who::Open).say.as_str()), ("OpenCode", ""));
         assert!(!row(&v, Who::Claude).on, "it waits for the review");
         assert_eq!(gpt.bars.last().unwrap().to, 1., "a bar still going touches now");
         for span in [Span::Recent, Span::Day, Span::Split] {
-            assert_eq!(view([&p].into_iter(), ms(83, 0), KST, span), view([&p].into_iter(), ms(83, 50), KST, span), "nothing to draw again within a minute");
-            assert_eq!(view([].into_iter(), ms(83, 0), KST, span).rows.len(), 4);
+            assert_eq!(seen([&p].into_iter(), ms(83, 0), KST, span), seen([&p].into_iter(), ms(83, 50), KST, span), "nothing to draw again within a minute");
+            assert_eq!(seen([].into_iter(), ms(83, 0), KST, span).rows.len(), 4);
         }
         // 90 minutes later: gone there, but still today's.
         let (at, p) = (ms(170, 0), r.part(ms(170, 0)));
-        assert!(row(&view([&p].into_iter(), at, KST, Span::Recent), Who::Gemini).bars.is_empty());
-        let day = view([&p].into_iter(), at, KST, Span::Day);
+        assert!(row(&seen([&p].into_iter(), at, KST, Span::Recent), Who::Gemini).bars.is_empty());
+        let day = seen([&p].into_iter(), at, KST, Span::Day);
         assert_eq!((row(&day, Who::Gemini).bars.len(), day.start.as_str()), (1, "14:00"), "from its first work on (5:00 UTC)");
     }
 
@@ -1053,7 +1237,7 @@ mod tests {
         // 14:00 to 17:00 here; the last 15 minutes since 16:45. A review over it from 16:40 to 16:50, another at 16:45.
         let run = |from: i64, to: Option<i64>| Run { who: Who::Gpt, from, to, effort: Effort::High, role: "검수", name: None };
         let part = Part { runs: vec![run(ms(0, 0), Some(ms(3, 0))), run(ms(160, 0), Some(ms(170, 0))), run(ms(160, 0), Some(ms(165, 0))), run(ms(176, 0), None)], marks: vec![] };
-        let v = view([&part].into_iter(), ms(179, 30), 32400, Span::Split);
+        let v = seen([&part].into_iter(), ms(179, 30), 32400, Span::Split);
         let bars: Vec<(f32, f32)> = v.rows.iter().find(|r| r.who == Who::Gpt).unwrap().bars.iter().map(|b| (b.from, b.to)).collect();
         assert_eq!(v.start, "14:00");
         assert_eq!(bars.len(), 5, "the one across the cut is two bars: {bars:?}");
@@ -1061,11 +1245,11 @@ mod tests {
         assert!((bars[2].1 - (RIGHT + (1. - RIGHT) / 3.)).abs() < 1e-4 && bars[4].1 == 1., "{bars:?}");
         // Just begun: the earlier part is not blown up to fill its room.
         let new = Part { runs: vec![run(ms(178, 0), None)], marks: vec![] };
-        let v = view([&new].into_iter(), ms(179, 30), 32400, Span::Split);
+        let v = seen([&new].into_iter(), ms(179, 30), 32400, Span::Split);
         assert_eq!(v.start, "16:10");
         // One after the other within this very minute: side by side.
         let two = Part { runs: vec![run(ms(179, 0), Some(ms(179, 10))), run(ms(179, 20), Some(ms(179, 28)))], marks: vec![] };
-        let v = view([&two].into_iter(), ms(179, 30), 32400, Span::Split);
+        let v = seen([&two].into_iter(), ms(179, 30), 32400, Span::Split);
         let b = &v.rows.iter().find(|r| r.who == Who::Gpt).unwrap().bars;
         assert!(b[0].to < b[1].from && b[1].to < 1., "{b:?}");
         // The day goes on past midnight, until 5 in the morning.
@@ -1075,13 +1259,13 @@ mod tests {
         assert_eq!(day_start(at(15) - 1, 32400), at(-9));
         // What went on over its beginning is drawn from there: the lane is empty before it.
         let over = Part { runs: vec![run(at(15) - 10 * MIN_MS, Some(at(15) + 5 * MIN_MS)), run(at(15) - 5 * MIN_MS, Some(at(15)))], marks: vec![] };
-        let v = view([&over].into_iter(), at(15) + 9 * MIN_MS, 32400, Span::Day);
+        let v = seen([&over].into_iter(), at(15) + 9 * MIN_MS, 32400, Span::Day);
         let b = &v.rows.iter().find(|r| r.who == Who::Gpt).unwrap().bars;
         assert!(b.len() == 1 && (b[0].from - 80. / 90.).abs() < 0.001, "{b:?}");
         // Ten minutes into it, last night's is gone.
         let night = Part { runs: vec![run(at(15) - 20 * MIN_MS, Some(at(15) - 10 * MIN_MS)), run(at(15) + MIN_MS, Some(at(15) + 2 * MIN_MS))], marks: vec![] };
         for span in [Span::Split, Span::Day] {
-            let v = view([&night].into_iter(), at(15) + 10 * MIN_MS, 32400, span);
+            let v = seen([&night].into_iter(), at(15) + 10 * MIN_MS, 32400, span);
             assert_eq!(v.rows.iter().find(|r| r.who == Who::Gpt).unwrap().bars.len(), 1);
         }
     }
@@ -1089,10 +1273,10 @@ mod tests {
     #[test]
     fn at_once_they_stand_above_one_another() {
         let run = |who: Who, from: i64, to: i64| Run { who, from: ms(from, 0), to: Some(ms(to, 0)), effort: Effort::High, role: "", name: None };
-        let runs = vec![run(Who::Claude, 0, 60), run(Who::Gemini, 10, 30), run(Who::Gpt, 12, 20), run(Who::DeepSeek, 14, 18), run(Who::Gpt, 15, 40), run(Who::Gemini, 35, 38)];
-        let v = view([&Part { runs, marks: vec![] }].into_iter(), ms(60, 0), 32400, Span::Recent);
+        let runs = vec![run(Who::Claude, 0, 60), run(Who::Gemini, 10, 30), run(Who::Gpt, 12, 20), run(Who::Open, 14, 18), run(Who::Gpt, 15, 40), run(Who::Gemini, 35, 38)];
+        let v = seen([&Part { runs, marks: vec![] }].into_iter(), ms(60, 0), 32400, Span::Recent);
         let levels = |w: Who| v.rows.iter().find(|r| r.who == w).unwrap().bars.iter().map(|b| b.level).collect::<Vec<_>>();
-        assert_eq!((levels(Who::Gemini), levels(Who::Gpt), levels(Who::DeepSeek), levels(Who::Claude)), (vec![0, 0], vec![1, 2], vec![2], vec![0]), "three at the most");
+        assert_eq!((levels(Who::Gemini), levels(Who::Gpt), levels(Who::Open), levels(Who::Claude)), (vec![0, 0], vec![1, 2], vec![2], vec![0]), "three at the most");
     }
 
     #[test]
@@ -1142,6 +1326,6 @@ mod tests {
             println!("{} {} MB in {} ms", id.chars().take(6).collect::<String>(), l.len / 1_000_000, t1.elapsed().as_millis());
             all.push(l.reader.part(now));
         }
-        println!("{} ms\n{:#?}", t0.elapsed().as_millis(), view(all.iter(), now, off, Span::Split));
+        println!("{} ms\n{:#?}", t0.elapsed().as_millis(), seen(all.iter(), now, off, Span::Split));
     }
 }

@@ -13,6 +13,7 @@ mod agents;
 mod chat;
 mod find;
 mod home;
+mod orchestration;
 mod overlays;
 mod palette;
 mod pipeline;
@@ -277,6 +278,8 @@ pub struct Workspace {
     sidebar_wide: bool,
     /// The orchestration tracks at the sidebar's foot (tracks.rs).
     tracks: tracks::Panel,
+    /// What the orchestration settings meet on this PC (orchestration.rs).
+    orch: orchestration::Orch,
     save_pending: bool,
     /// settings.toml's time and size when it was last read and applied (its watcher's echo of that is skipped).
     settings_seen: Option<(Option<std::time::SystemTime>, u64)>,
@@ -495,6 +498,7 @@ impl Workspace {
             ws_tab: HashMap::new(),
             sidebar_wide: saved.sidebar_expanded,
             tracks: tracks::Panel::new(loaded.config.orchestration.show_tracks),
+            orch: Default::default(),
             save_pending: false,
             ws_file_unreadable,
             settings_seen: None,

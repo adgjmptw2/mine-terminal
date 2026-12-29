@@ -317,7 +317,7 @@ fn read_object(p: &Path) -> Option<Map<String, Value>> {
     serde_json::from_str::<Value>(&std::fs::read_to_string(p).ok()?).ok()?.as_object().cloned()
 }
 
-fn write_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = write_beside(p, bytes)?;
     std::fs::rename(&tmp, p).inspect_err(|_| {
         // Not left behind (it would make a new folder look like someone else's).

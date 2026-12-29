@@ -14,6 +14,7 @@ pub mod icon;
 pub mod ime;
 pub mod instance;
 pub mod ipc;
+pub mod orchestration;
 pub mod paths;
 pub mod pipeline;
 pub mod procmon;

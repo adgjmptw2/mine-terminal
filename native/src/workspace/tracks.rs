@@ -1,6 +1,7 @@
 //! The orchestration tracks at the foot of the wide sidebar (crate::tracks reads them), off until chosen (settings'
 //! [orchestration] show_tracks, or the button in the title strip). Two looks (tracks_style): "today", a row for each
-//! of the five as in a music editor, the last 15 minutes wider than the day before them; "one", all of them in one
+//! who works or has a part by the settings as in a music editor, the last 15 minutes wider than the day before them;
+//! "one", all of them in one
 //! lane, Claude at its floor and whom it asked above it, a click between the last 90 minutes and today. Jev's marks are
 //! the decisions on who does what how deep; a bar is as high as the effort asked for. They are the focused pane's
 //! Claude Code session's; where there is none (홈, a shell, another agent) every session's together. Nothing moves by
@@ -39,11 +40,13 @@ pub struct Panel {
     day: bool,
     /// They were on at the last look at the settings.
     was_on: bool,
+    /// Claude Code is not handed the settings.
+    apart: bool,
 }
 
 impl Panel {
     pub fn new(was_on: bool) -> Panel {
-        Panel { was_on, day: false, room: true, run: None, dirs: Vec::new(), parts: Parts::new(), pane: None, session: None, view: None }
+        Panel { was_on, apart: false, day: false, room: true, run: None, dirs: Vec::new(), parts: Parts::new(), pane: None, session: None, view: None }
     }
 }
 
@@ -53,7 +56,7 @@ fn color(who: Who) -> Hsla {
         Who::Gemini => if dark { 0x79a6f6 } else { 0x3f74d1 },
         Who::Claude => 0xd97757,
         Who::Gpt => c().fg,
-        Who::DeepSeek => if dark { 0xcdaa66 } else { 0x99752c },
+        Who::Open => if dark { 0xcdaa66 } else { 0x99752c },
     })
 }
 
@@ -100,7 +103,15 @@ impl Workspace {
             self.save_soon(cx);
         }
         self.tracks_sync(cx);
+        if on {
+            self.orch_look(cx);
+        }
         // Worked out anew when drawn.
+        self.tracks.view = None;
+    }
+
+    /// Which tools there are, or how Claude Code gets the rules, was looked up again.
+    pub(super) fn tracks_anew(&mut self) {
         self.tracks.view = None;
     }
 
@@ -145,6 +156,7 @@ impl Workspace {
                 }
             });
             self.tracks.run = Some((run, news));
+            self.orch_look(cx);
         }
         if !self.config.orchestration.show_tracks {
             // Off: nothing of it is left, the reading thread neither.
@@ -177,7 +189,9 @@ impl Workspace {
             Some(id) => self.tracks.parts.get(id).into_iter().collect(),
             None => self.tracks.parts.values().collect(),
         };
-        let v = Some(view(parts.into_iter(), now_utc(), crate::resets_model::local_offset(), span));
+        let crew = self.orch_crew();
+        let v = Some(view(parts.into_iter(), now_utc(), crate::resets_model::local_offset(), span, &crew));
+        self.tracks.apart = crew.apart;
         let new = v != self.tracks.view || session != self.tracks.session;
         (self.tracks.view, self.tracks.session) = (v, session);
         new
@@ -241,15 +255,18 @@ impl Workspace {
             None => (false, String::new()),
         };
         // Each of the five: its line, and its marks or bars.
-        let sand = color(Who::DeepSeek);
+        let sand = color(Who::Open);
         let ticks = v.marks.iter().map(|m| if m.1 { Mark::up(m.0, 11., sand) } else { Mark::up(m.0, 6., sand.opacity(0.6)) }).collect();
-        let mut rows = vec![(line(Kind::Opencode, "Jev".into(), say, false, decided), ticks)];
+        let mut rows: Vec<(_, Vec<Mark>)> = Vec::new();
+        if v.jev {
+            rows.push((line(Kind::Opencode, "Jev".into(), say, false, decided), ticks));
+        }
         for r in &v.rows {
             let kind = match r.who {
                 Who::Gemini => Kind::Agy,
                 Who::Claude => Kind::Claude,
                 Who::Gpt => Kind::Codex,
-                Who::DeepSeek => Kind::Opencode,
+                Who::Open => Kind::Opencode,
             };
             let paint = color(r.who);
             let bars = r.bars.iter().map(|b| Mark { from: b.from, to: b.to, up: 0., h: height(b.effort), color: paint }).collect();
@@ -258,7 +275,19 @@ impl Workspace {
         let whose = if self.tracks.session.is_some() { "이 칸" } else { "모든 세션" };
         let head = div().flex().justify_between().pb(px(9.)).text_size(px(12.)).text_color(muted).child("오케스트레이션").child(whose);
         let axis = div().relative().flex().justify_between().text_size(px(11.)).text_color(muted).child(v.start.clone()).child("지금");
-        let out = div().id("tracks").flex_none().flex().flex_col().px(px(6.)).child(head);
+        // The settings are not Claude Code's yet: said here, where they would be seen at work.
+        let apart = self.tracks.apart.then(|| {
+            div()
+                .id("tracks-apart")
+                .pb(px(9.))
+                .text_size(px(12.))
+                .text_color(hex(c().accent))
+                .cursor_pointer()
+                .hover(|s| s.text_color(hex(c().fg)))
+                .child("설정이 Claude에 연결되지 않음")
+                .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.open_settings(Some("orchestration"), window, cx)))
+        });
+        let out = div().id("tracks").flex_none().flex().flex_col().px(px(6.)).child(head).children(apart);
         if !one {
             let row_h = if low { ROW_LOW } else { ROW };
             let rows = rows.into_iter().map(|(head, marks)| div().flex_none().h(px(row_h)).flex().flex_col().gap(px(3.)).child(head).child(lane(marks, LANE, true)));
