@@ -2533,8 +2533,9 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     let mut clock = 0;
     let mut add = |mut v: Value| {
         clock += 5;
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 % 86400;
-        v["timestamp"] = json!(format!("2026-12-28T{:02}:{:02}:{:02}.000Z", t / 3600, t / 60 % 60, t % 60));
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let (y, m, d) = crate::resets_model::civil(t / 86400);
+        v["timestamp"] = json!(format!("{y}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z", t / 3600 % 24, t / 60 % 60, t % 60));
         use std::io::Write;
         writeln!(std::fs::OpenOptions::new().append(true).open(&log).unwrap(), "{v}").unwrap();
     };
@@ -2593,12 +2594,61 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     }
     smoke::check(sent.iter().all(|c| c["locked"] == true && c["args"].as_array().unwrap().iter().any(|a| a == "--standalone")), "OpenCode ran without its lock or its own server");
     smoke::check(!written().iter().any(|v| v.to_string().contains("hunter2")), "a password in the log");
+    let little = |c: &Value| c["args"].as_array().is_some_and(|a| a.iter().any(|x| x == "opencode-go/deepseek-v4.1-flash#low"));
+    smoke::check(sent.iter().all(little), "asked without saying to think little");
+    // Where its pane is, and the name the user gives the session: at once, with no line in the log for it.
+    let place = |cx: &Cx| st(cx).places.first().cloned().flatten();
+    smoke::check(place(cx).is_some_and(|p| p.0 == "2번째 탭" && p.1), format!("the room's pane: {:?}", place(cx)));
+    let note = std::fs::read_dir(home.join("sessions")).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains(&session))));
+    let Some(note) = note else { return smoke::check(false, "the fake Claude keeps no note") };
+    let mut body: Value = serde_json::from_str(&std::fs::read_to_string(&note).unwrap()).unwrap();
+    (body["name"], body["nameSource"]) = (json!("새로 지은 이름"), json!("user"));
+    let k = written().len();
+    std::fs::write(&note, body.to_string()).unwrap();
+    let named = until(cx, 5000, || st(cx).rows.first().is_some_and(|r| r.1 == "새로 지은 이름")).await;
+    smoke::check(named && written().len() == k, format!("renamed: {:?}", st(cx).rows));
+    let first = act(cx, ws, |w, win, cx| {
+        let f = w.focused();
+        w.activate(Some(0), win, cx);
+        f
+    });
+    smoke::check(place(cx).is_some_and(|p| !p.1), "another pane has the keyboard, and the room says its own does");
+    act(cx, ws, |w, win, cx| w.go_to_pane(agent, win, cx));
+    smoke::check(place(cx).is_some_and(|p| p.1) && first.flatten() == Some(agent), "to the room's pane");
     // The room is this Claude tab's: a message goes into it.
     smoke::check(st(cx).can_send, "the room cannot be written to");
     act(cx, ws, |w, _, cx| w.pipe_draft("고마워", cx));
     act(cx, ws, |w, win, cx| w.pipe_send(win, cx));
     let shown = until(cx, 5000, || read(cx, ws, |w| w.engine(agent)).flatten().is_some_and(|e| e.screen_text().join("").contains("(단톡방) 고마워"))).await;
     smoke::check(shown, format!("the Claude tab got it: {:?}", st(cx).note));
+    // To look at (NOOK_SMOKE_SHOTS), and no more of the run: two Claudes side by side, two rooms of sessions that ended.
+    if nook::paths::env("NOOK_SMOKE_SHOTS").is_some() {
+        let tab = read(cx, ws, |w| w.tab_titles()[1].0).unwrap();
+        act(cx, ws, |w, win, cx| w.split_pane_kind(tab, agent, Dir::Row, Kind::Claude, win, cx));
+        wait(cx, 3000).await;
+        let notes = std::fs::read_dir(home.join("sessions")).unwrap().flatten().map(|f| f.path()).filter(|f| *f != note);
+        let other = notes.filter_map(|f| Some((serde_json::from_str::<Value>(&std::fs::read_to_string(&f).ok()?).ok()?, f))).next();
+        let Some((mut v, f)) = other else { return smoke::check(false, "no second Claude") };
+        (v["name"], v["nameSource"]) = (json!("마인챗"), json!("user"));
+        std::fs::write(&f, v.to_string()).unwrap();
+        for (id, t, title, say) in [(v["sessionId"].as_str().unwrap(), "10:12:00", "GitHub 기반 개발 역량", "확인하고 올렸어"), ("00000000-aaaa", "09:40:00", "GitHub 기반 개발 역량", "시험은 다 통과했어"), ("00000000-bbbb", "09:10:00", "특허놀이터 검색 화면 고치기", "이제 설치만 남았어")] {
+            for mut e in [json!({"actor": "claude", "kind": "start", "title": title, "turn": id}), json!({"actor": "claude", "kind": "say", "say": say, "by": "opencode"}), json!({"actor": "claude", "kind": "next", "summary": {"decision": "done"}})] {
+                (e["t"], e["src"], e["session"], e["task_id"], e["repo"]) = (json!(format!("{} {t}", &nook::pipeline::local_now()[..10])), json!("mine"), json!(id), json!(format!("mine-{id}")), json!("c:/users/hong/work"));
+                let _ = nook::pipeline::append(&events, &e);
+            }
+        }
+        wait(cx, 2500).await;
+        act(cx, ws, |w, win, cx| w.pipe_view(None, win, cx));
+        snap(cx, ws, "talk-list").await;
+        act(cx, ws, |w, win, cx| w.pipe_view(Some(format!("session:{session}")), win, cx));
+        set("slow");
+        add(ask("s1", "버튼도 봐줘"));
+        add(says("버튼을 고쳤어요."));
+        until(cx, 8000, || st(cx).asking.is_some()).await;
+        snap(cx, ws, "talk-room").await;
+        act(cx, ws, |w, win, cx| w.pipe_view(None, win, cx));
+        return snap(cx, ws, "talk-asking").await;
+    }
     // While Claude is at work: a review that ends, and what the user writes, both in the room.
     let queued = |id: &str, mode: &str, kind: &str, s: &str| json!({"type": "attachment", "uuid": id, "attachment": {"type": "queued_command", "commandMode": mode, "origin": {"kind": kind}, "prompt": s}});
     add(ask("u1b", "버튼도 봐줘"));
@@ -2609,7 +2659,11 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     smoke::check(until(cx, 6000, || room(cx).iter().any(|m| m.who == "chatgpt" && m.meta.starts_with("검수"))).await, format!("a review that ended while Claude worked: {:?}", st(cx).rows));
     add(queued("q2", "prompt", "human", "글자 크기도 봐줘"));
     smoke::check(until(cx, 6000, || room(cx).iter().any(|m| m.own && m.text.join(" ").contains("글자 크기도"))).await, "what the user wrote while Claude worked is not in the room");
+    set("slow");
     add(says("버튼과 글자 크기를 고쳤어요."));
+    smoke::check(until(cx, 6000, || st(cx).asking.as_ref() == Some(&session)).await, "nothing shows that an answer is on its way");
+    set("ok");
+    smoke::check(until(cx, 6000, || st(cx).asking.is_none()).await, "it shows as on its way for ever");
     smoke::check(until(cx, 12000, || talked(cx, "chatgpt")).await, format!("ChatGPT talks of its review: {:?}", room(cx).iter().map(|m| (m.name, m.text.join(" "))).collect::<Vec<_>>()));
     // Claude's own log has it too: not said twice in the room.
     add(ask("u2", "(단톡방) 고마워"));
@@ -2645,11 +2699,16 @@ async fn talk_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
     add(tells("풀린 동안의 일을 봅니다"));
     wait(cx, 2500).await;
     smoke::check(!written().iter().any(|v| v["turn"] == "u2c"), "written in a rest that began with a refused sign-in");
-    set("ok");
+    set("nolow");
+    let n = runs().len();
     act(cx, ws, |w, _, cx| w.pipe_talk_again(cx));
     smoke::check(until(cx, 8000, || matches!(st(cx).talk, State::Ready(_))).await, "ready after the refusals");
     smoke::check(until(cx, 5000, || written().iter().any(|v| v["turn"] == "u2c" && v["actor"] == "user")).await, "what was asked meanwhile is not in the room");
     smoke::check(until(cx, 12000, || runs().last().is_some_and(|c| c["input"].as_str().is_some_and(|s| s.contains("풀린 동안")))).await, "what was asked meanwhile was not told");
+    // A model that has no such thing is asked as it is, there and then, and from then on.
+    smoke::check(until(cx, 5000, || runs().len() >= n + 2).await, "not asked again without it");
+    smoke::check(little(&runs()[n]) && runs()[n + 1..].iter().all(|c| !little(c)), "how it was asked after it could not think little");
+    set("ok");
     // Stopped by the user: over, and not talked about.
     wait(cx, 2000).await;
     let n = runs().len();

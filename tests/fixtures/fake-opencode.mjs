@@ -6,6 +6,8 @@
 //   expired  signed in as far as `auth list` knows, refused when it is asked
 //   down     ends badly whatever it is asked
 //   tool     signed in, uses a tool, and works on for 3 s before it answers (then "survived" is in the log)
+//   nolow    signed in, its models cannot be asked to think little ("#low"); answers otherwise
+//   slow     signed in, answers after 1.5 s
 //   ok       signed in, answers (anything else)
 // FAKE_OPENCODE_LOG: every call is appended there as {args, input, locked} (locked: its folder's opencode.json gives
 // the agent no tool).
@@ -48,6 +50,11 @@ if (args[0] === "auth") {
     say({ type: "error", error: { name: "APIError", data: { message: "401 Unauthorized" } } });
     process.exit(1);
   }
+  if (mode === "nolow" && args.some((a) => a.endsWith("#low"))) {
+    say({ type: "error", error: { type: "provider.no-route", message: "Variant unavailable for opencode-go/deepseek-v4.1-flash: low" } });
+    process.exit(1);
+  }
+  if (mode === "slow") await new Promise((r) => setTimeout(r, 1500));
   say({ type: "step_start", part: { type: "step-start" } });
   if (mode === "tool") {
     say({ type: "tool_use", part: { type: "tool", tool: "shell", state: { status: "completed" } } });

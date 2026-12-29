@@ -196,6 +196,13 @@ pub(super) struct Pipe {
     talk: Option<Talk>,
     talk_state: talk::State,
     talk_tasks: Vec<Task<()>>,
+    /// The session whose lines OpenCode is writing now.
+    asking: Option<String>,
+    /// The Claude Code sessions in the panes now, looked at while the panel is open; and the names their users gave them
+    /// (kept when one ends).
+    live: HashMap<String, PaneId>,
+    names: HashMap<String, String>,
+    feed: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -214,6 +221,10 @@ pub struct PipeState {
     /// The talk runs, and what it last said of itself.
     pub talking: bool,
     pub talk: talk::State,
+    /// Someone's lines are being written.
+    pub asking: Option<String>,
+    /// Per row: where its pane is, and whether that pane has the keyboard (None: its session runs in none).
+    pub places: Vec<Option<(String, bool)>>,
 }
 
 /// An actor's picture kind.
@@ -225,6 +236,11 @@ fn kind_of(logo: &str) -> Option<Kind> {
         "opencode" => Kind::Opencode,
         _ => return None,
     })
+}
+
+/// On the room of the pane that has the keyboard.
+fn here_mark() -> gpui::Div {
+    div().flex_none().px(px(6.)).rounded_full().text_size(px(10.5)).line_height(px(16.)).text_color(rgb(c().fg)).bg(rgb(c().accent_soft)).child("지금 칸")
 }
 
 fn avatar(who: &str, size: f32) -> AnyElement {
@@ -246,7 +262,46 @@ fn decode_thumb(path: PathBuf, max: u32) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
+impl Pipe {
+    /// A room is shown, and its newest line (or nearly).
+    fn at_end(&self) -> bool {
+        let (o, m) = (self.scroll.offset().y, self.scroll.max_offset().y);
+        self.view.is_some() && (m + o).abs() < px(40.)
+    }
+
+    /// The room's name: the one the user gave its session, else the log's. May be "".
+    fn title(&self, t: &pm::Task) -> String {
+        t.id.strip_prefix("session:").and_then(|s| self.names.get(s)).unwrap_or(&t.title).clone()
+    }
+
+    /// OpenCode is writing the room's lines (no one else is shown typing there).
+    fn asked(&self, t: &pm::Task) -> bool {
+        self.asking.is_some() && t.id.strip_prefix("session:") == self.asking.as_deref()
+    }
+}
+
 impl Workspace {
+    /// The pane a room's Claude Code runs in, if it still does.
+    fn pipe_pane(&self, t: &pm::Task) -> Option<PaneId> {
+        let live = &self.pipe.as_ref()?.live;
+        let id = match t.id.strip_prefix("session:") {
+            Some(s) => live.get(s).copied(),
+            // A room of older scripts names its pane only; not when another session is known to be there.
+            None => t.pane.as_deref().filter(|_| self.pipe_can_send(t)).and_then(|p| p.parse().ok()).filter(|id| !live.values().any(|x| x == id)),
+        }?;
+        self.panes.get(&id).is_some_and(|p| p.ended.is_none()).then_some(id)
+    }
+
+    /// Where pane `id` is, for someone looking at the window: its workspace and tab as far as there are others, and its
+    /// place among the tab's panes. May be "".
+    fn pane_place(&self, id: PaneId) -> String {
+        let Some(tab) = self.panes.get(&id).and_then(|p| self.tabs.iter().find(|t| t.id == p.tab)) else { return String::new() };
+        let beside: Vec<u32> = self.tabs.iter().filter(|t| t.ws == tab.ws).map(|t| t.id).collect();
+        let space = (tab.ws != self.active_ws).then(|| self.space(&tab.ws).map(|s| s.name.clone())).flatten();
+        let name = tab.name.clone().or_else(|| (beside.len() > 1).then(|| format!("{}번째 탭", beside.iter().position(|t| *t == tab.id).unwrap_or(0) + 1)));
+        [space, name, Some(tab.root.place(id))].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+    }
+
     fn pipe_new(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pipe {
         let input = cx.new(|cx| {
             let mut a = TextArea::new("메시지 보내기…", 140., window, cx);
@@ -296,6 +351,10 @@ impl Workspace {
             talk: None,
             talk_state: talk::State::Off,
             talk_tasks: Vec::new(),
+            asking: None,
+            live: HashMap::new(),
+            names: HashMap::new(),
+            feed: None,
             _subs: vec![sub],
         }
     }
@@ -355,10 +414,20 @@ impl Workspace {
             }));
             self.pipe_focus(window, cx);
             self.pipe_talk_sync(window, cx);
+            let feed = cx.spawn_in(window, async move |ws: WeakEntity<Workspace>, cx: &mut AsyncWindowContext| {
+                while let Ok(true) = ws.update(cx, |ws, cx| ws.pipe_feed(cx)) {
+                    cx.background_executor().timer(FEED).await;
+                }
+            });
+            if let Some(p) = self.pipe.as_mut() {
+                p.feed = Some(feed);
+            }
         } else if let Some(p) = self.pipe.as_mut() {
             p.open = false;
             p.talk = None;
             p.talk_tasks.clear();
+            p.asking = None;
+            p.feed = None;
             p.reader.close();
             p.tx = None;
             p.reading = None;
@@ -411,8 +480,7 @@ impl Workspace {
         }
         if lines_came {
             // At the bottom of a room (or near it), new messages are followed.
-            let (o, m) = (p.scroll.offset().y, p.scroll.max_offset().y);
-            let follow = p.view.is_some() && (m + o).abs() < px(40.);
+            let follow = p.at_end();
             p.tasks = pm::group(&p.events);
             self.pipe_refresh(window, cx);
             // Still in that room (not sent back to the list by a rewritten log).
@@ -1072,13 +1140,15 @@ impl Workspace {
                 draft_images: Vec::new(),
                 talking: false,
                 talk: talk::State::Off,
+                asking: None,
+                places: Vec::new(),
             };
         };
         let rows = p
             .tasks
             .iter()
             .zip(&p.rows)
-            .map(|(t, r)| (t.id.clone(), t.title.clone(), pm::repo_name(&t.repo), t.state.label(), r.last.clone(), r.unread))
+            .map(|(t, r)| (t.id.clone(), p.title(t), pm::repo_name(&t.repo), t.state.label(), r.last.clone(), r.unread))
             .collect();
         let draft = p.view.as_ref().and_then(|v| p.drafts.get(v)).cloned().unwrap_or_default();
         PipeState {
@@ -1093,6 +1163,8 @@ impl Workspace {
             draft_images: draft.images.iter().map(|s| s.name.clone()).collect(),
             talking: p.talk.is_some(),
             talk: p.talk_state.clone(),
+            asking: p.asking.clone(),
+            places: p.tasks.iter().map(|t| self.pipe_pane(t).map(|id| (self.pane_place(id), self.focused() == Some(id)))).collect(),
         }
     }
 
@@ -1153,6 +1225,10 @@ impl Workspace {
                 .hover(|s| s.bg(p_.ink(0.08)).text_color(rgb(p_.fg)))
                 .child(glyph)
         };
+        let pane = current.as_ref().and_then(|t| self.pipe_pane(t));
+        let here = pane.is_some() && pane == self.focused();
+        let named = current.as_ref().and_then(|t| Some(self.pipe.as_ref()?.title(t))).unwrap_or_default();
+        let place = pane.map(|id| self.pane_place(id)).unwrap_or_default();
         let title: AnyElement = match &current {
             Some(t) => div()
                 .flex()
@@ -1160,7 +1236,14 @@ impl Workspace {
                 .gap(px(4.))
                 .min_w_0()
                 .child(icon_btn("pipe-back", "‹").tooltip(super::hint("목록")).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.pipe_view(None, window, cx))))
-                .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(if t.title.is_empty() { pm::repo_name(&t.repo) } else { t.title.clone() }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(if named.is_empty() { pm::repo_name(&t.repo) } else { named }))
+                        .when(!place.is_empty(), |d| d.child(div().truncate().text_size(px(11.)).text_color(rgb(p_.muted)).child(place))),
+                )
                 .into_any_element(),
             None => div().pl(px(2.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("파이프라인").into_any_element(),
         };
@@ -1175,6 +1258,24 @@ impl Workspace {
             .pr(px(8.))
             .child(title)
             .child(div().flex_1())
+            .when(here, |d| d.child(here_mark()))
+            .when_some(pane.filter(|_| !here), |d, id| {
+                d.child(
+                    div()
+                        .id("pipe-go")
+                        .flex_none()
+                        .px(px(9.))
+                        .rounded_full()
+                        .text_size(px(11.5))
+                        .line_height(px(22.))
+                        .text_color(rgb(p_.fg2))
+                        .bg(p_.ink(0.06))
+                        .hover(|s| s.bg(p_.ink(0.12)).text_color(rgb(p_.fg)))
+                        .tooltip(super::hint("이 방의 칸으로 가기"))
+                        .child("칸으로")
+                        .on_click(cx.listener(move |ws, _: &ClickEvent, window, cx| ws.go_to_pane(id, window, cx))),
+                )
+            })
             .child(icon_btn("pipe-close", "✕").tooltip(super::hint("닫기")).on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.toggle_pipeline(Some(false), window, cx))));
         let body = match current.as_ref() {
             Some(t) => self.render_room(t, &mono, me.clone(), cx),
@@ -1254,12 +1355,28 @@ impl Workspace {
         }
         let today = pm::today();
         let ready = matches!(p.talk_state, talk::State::Ready(_));
+        let now = pm::now_ms();
         let mut col = div().flex().flex_col().pt(px(2.));
         // With rooms to show, only what the user can do something about stands above them.
         if !ready && p.talk.is_some() {
             col = col.children(talk.map(|card| div().pb(px(8.)).child(card)));
         }
-        for (t, r) in p.tasks.iter().zip(&p.rows) {
+        // The rooms of the sessions in the panes first, each with its pane's place; those that ended below, quieter.
+        let focused = self.focused();
+        let mut rooms: Vec<_> = p.tasks.iter().zip(&p.rows).map(|(t, r)| (t, r, self.pipe_pane(t))).collect();
+        rooms.sort_by_key(|x| x.2.is_none());
+        let both = rooms.first().is_some_and(|x| x.2.is_some()) && rooms.last().is_some_and(|x| x.2.is_none());
+        let heading = |s: &'static str| div().px(px(8.)).pt(px(8.)).pb(px(2.)).text_size(px(11.)).text_color(rgb(p_.muted)).child(s);
+        for (i, &(t, r, pane)) in rooms.iter().enumerate() {
+            if both && (i == 0 || pane.is_none() && rooms[i - 1].2.is_some()) {
+                col = col.child(heading(if i == 0 { "켜진 방" } else { "지난 방" }));
+            }
+            let here = pane.is_some() && pane == focused;
+            let place = pane.map(|id| self.pane_place(id)).unwrap_or_default();
+            let title = p.title(t);
+            // Whoever is at a step is shown typing before the one who tells of it.
+            let asked = p.asked(t) && !p.row_cache.get(&t.id).is_some_and(|c| c.1.0.iter().any(|b| pm::fresh(b, now)));
+            let (who, last) = if asked { ("claude", "Claude 입력 중…".to_string()) } else { (r.who, r.last.clone()) };
             let unread = r.unread;
             let (bg, fg) = match t.state {
                 pm::State::Run => (Some(rgb(p_.accent_soft).into()), p_.fg),
@@ -1277,8 +1394,10 @@ impl Workspace {
                     .px(px(8.))
                     .py(px(7.))
                     .rounded(px(10.))
+                    .when(here, |d| d.bg(p_.ink(0.05)))
+                    .when(both && pane.is_none() && !unread, |d| d.opacity(0.6))
                     .hover(|s| s.bg(rgb(p_.high)))
-                    .child(avatar(r.who, 32.))
+                    .child(avatar(who, 32.))
                     .child(
                         div()
                             .flex_1()
@@ -1298,9 +1417,11 @@ impl Workspace {
                                             .truncate()
                                             .text_size(px(13.))
                                             .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                            .child(if t.title.is_empty() { "(제목 없음)".to_string() } else { t.title.clone() }),
+                                            .child(if title.is_empty() { "(제목 없음)".to_string() } else { title }),
                                     )
-                                    .child(div().flex_shrink(1.).min_w_0().max_w(gpui::relative(0.35)).truncate().text_size(px(11.)).text_color(rgb(p_.muted)).child(pm::repo_name(&t.repo)))
+                                    // Its pane's place; the folder for one that has none.
+                                    .child(div().flex_shrink(1.).min_w_0().max_w(gpui::relative(0.4)).truncate().text_size(px(11.)).text_color(rgb(p_.muted)).child(if pane.is_some() { place } else { pm::repo_name(&t.repo) }))
+                                    .when(here, |d| d.child(here_mark()))
                                     .child(div().flex_1())
                                     .child(div().flex_none().text_size(px(11.)).text_color(rgb(p_.muted)).child(pm::fmt_time(&t.last, today))),
                             )
@@ -1310,7 +1431,7 @@ impl Workspace {
                                     .items_center()
                                     .gap(px(6.))
                                     .min_w_0()
-                                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(rgb(if unread { p_.fg2 } else { p_.muted })).child(r.last.clone()))
+                                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(rgb(if unread { p_.fg2 } else { p_.muted })).child(last))
                                     .child(
                                         div()
                                             .flex_none()
@@ -1383,7 +1504,9 @@ impl Workspace {
             }
             col = col.child(self.render_msg(i, m, mono, &on_link, cx));
         }
-        for (k, b) in typing.iter().enumerate() {
+        let asked = typing.is_empty() && self.pipe.as_ref().is_some_and(|p| p.asked(t));
+        let busy = typing.iter().map(|b| (b.who, b.name, format!("입력 중 · {}", pm::fmt_wait(b.since, now))));
+        for (k, (who, name, doing)) in busy.chain(asked.then(|| ("claude", "Claude", "입력 중…".to_string()))).enumerate() {
             col = col.child(
                 div()
                     .id(("pipe-typing", k))
@@ -1395,7 +1518,7 @@ impl Workspace {
                             .flex()
                             .items_end()
                             .gap(px(8.))
-                            .child(avatar(b.who, 28.))
+                            .child(avatar(who, 28.))
                             .child(
                                 div()
                                     .px(px(14.))
@@ -1415,8 +1538,8 @@ impl Workspace {
                             .gap(px(4.))
                             .text_size(px(10.5))
                             .text_color(rgb(p_.muted))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(p_.fg2)).child(b.name))
-                            .child(format!("입력 중 · {}", pm::fmt_wait(b.since, now))),
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(p_.fg2)).child(name))
+                            .child(doing),
                     ),
             );
         }
@@ -1708,16 +1831,28 @@ impl Workspace {
         }
         p.talk = None;
         p.talk_tasks.clear();
+        p.asking = None;
         p.talk_state = talk::State::Off;
         if want {
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<talk::State>();
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<talk::Heard>();
             p.talk_state = talk::State::Checking;
             p.talk = Some(Talk::start(model, run, move |s| tx.unbounded_send(s).is_ok()));
             let hear = cx.spawn_in(window, async move |ws: WeakEntity<Workspace>, cx: &mut AsyncWindowContext| {
-                while let Some(s) = rx.next().await {
+                while let Some(h) = rx.next().await {
                     let heard = ws.update(cx, |ws, cx| {
                         if let Some(p) = ws.pipe.as_mut() {
-                            p.talk_state = s;
+                            match h {
+                                talk::Heard::State(s) => p.talk_state = s,
+                                talk::Heard::Asking(who) => {
+                                    // Only its own room moves with it.
+                                    let mine = |s: &Option<String>| s.is_some() && p.view.as_deref().and_then(|v| v.strip_prefix("session:")) == s.as_deref();
+                                    let follow = p.at_end() && (mine(&who) || mine(&p.asking));
+                                    p.asking = who;
+                                    if follow {
+                                        p.scroll.scroll_to_bottom();
+                                    }
+                                }
+                            }
                         }
                         cx.notify();
                     });
@@ -1726,34 +1861,48 @@ impl Workspace {
                     }
                 }
             });
-            let feed = cx.spawn_in(window, async move |ws: WeakEntity<Workspace>, cx: &mut AsyncWindowContext| {
-                while let Ok(true) = ws.update(cx, |ws, _| ws.pipe_talk_feed()) {
-                    cx.background_executor().timer(FEED).await;
-                }
-            });
-            p.talk_tasks = vec![hear, feed];
+            p.talk_tasks = vec![hear];
         }
         cx.notify();
     }
 
-    /// Tells the talk which Claude Code sessions run in the panes now. False: there is none to tell.
-    fn pipe_talk_feed(&mut self) -> bool {
-        if self.pipe.as_ref().is_none_or(|p| p.talk.is_none()) {
+    /// Which Claude Code sessions run in the panes now, and what their users call them: for the rooms, and for the talk.
+    /// False: the panel is closed.
+    fn pipe_feed(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.pipe_open() {
             return false;
         }
+        let (mut live, mut names) = self.pipe.as_ref().map(|p| (p.live.clone(), p.names.clone())).unwrap_or_default();
         let mut ids: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.ended.is_none() && p.face() == Kind::Claude).map(|(id, _)| *id).collect();
         ids.sort_unstable();
+        let was = std::mem::take(&mut live);
         let mut found: Vec<Live> = Vec::new();
         for id in ids {
             self.claude_note(id);
             let Some((dir, pid, at)) = self.panes.get(&id).and_then(|p| p.note.clone()) else { continue };
-            // Caught mid-write: the next time.
-            let Some(s) = super::switch::read_note(&dir, pid, at) else { continue };
+            let Some(s) = super::switch::read_note(&dir, pid, at) else {
+                // Caught mid-write: as it was, till the next time.
+                live.extend(was.iter().find(|(_, p)| **p == id).map(|(s, p)| (s.clone(), *p)));
+                continue;
+            };
             // One session resumed in two panes has one room.
             if found.iter().any(|l| l.session == s.id) {
                 continue;
             }
-            found.push(Live { folder: super::switch::project_key(&s.cwd), session: s.id, dir: s.dir, pane: id.to_string(), pid: s.pid, cwd: s.cwd });
+            let name = s.name.as_deref().map(|n| crate::talk_model::plain(n, 60)).unwrap_or_default();
+            if name.is_empty() {
+                names.remove(&s.id);
+            } else {
+                names.insert(s.id.clone(), name.clone());
+            }
+            live.insert(s.id.clone(), id);
+            found.push(Live { folder: super::switch::project_key(&s.cwd), session: s.id, dir: s.dir, pane: id.to_string(), pid: s.pid, cwd: s.cwd, name });
+        }
+        if let Some(p) = self.pipe.as_mut()
+            && (&p.live, &p.names) != (&live, &names)
+        {
+            (p.live, p.names) = (live, names);
+            cx.notify();
         }
         if let Some(t) = self.pipe.as_ref().and_then(|p| p.talk.as_ref()) {
             t.live(found);

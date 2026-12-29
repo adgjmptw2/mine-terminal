@@ -130,6 +130,30 @@ impl Node {
         }
     }
 
+    /// Where pane `id` is, in words: "왼쪽", "오른쪽 위"; "" when it is alone. Panes the words do not tell apart are
+    /// numbered, in tree order.
+    pub fn place(&self, id: PaneId) -> String {
+        let word = |r: &Rect| {
+            let one = |a: f32, len: f32, first: &'static str, last: &'static str| match (a < 0.01, a + len > 0.99) {
+                (true, true) => "",
+                (true, false) => first,
+                (false, true) => last,
+                _ => "가운데",
+            };
+            let mut w = vec![one(r.x, r.w, "왼쪽", "오른쪽"), one(r.y, r.h, "위", "아래")];
+            w.retain(|x| !x.is_empty());
+            w.dedup();
+            w.join(" ")
+        };
+        let all: Vec<(PaneId, String)> = self.rects(UNIT).iter().map(|(p, r)| (*p, word(r))).collect();
+        let Some((_, mine)) = all.iter().find(|(p, _)| *p == id) else { return String::new() };
+        let same: Vec<PaneId> = all.iter().filter(|(_, w)| w == mine).map(|(p, _)| *p).collect();
+        match same.iter().position(|p| *p == id) {
+            Some(i) if same.len() > 1 => format!("{mine} {}", i + 1),
+            _ => mine.clone(),
+        }
+    }
+
     /// Divider lines between split halves, outermost first.
     pub fn dividers(&self, bx: Rect) -> Vec<Divider> {
         let mut out = Vec::new();
@@ -311,6 +335,19 @@ mod tests {
         let t = t.remove(1).unwrap();
         assert_eq!(t, Node::Pane(3));
         assert_eq!(t.remove(3), None);
+    }
+
+    #[test]
+    fn a_place_in_words() {
+        let words = |t: &Node| t.pane_ids().into_iter().map(|id| t.place(id)).collect::<Vec<_>>();
+        assert_eq!(words(&Node::Pane(1)), [""]);
+        assert_eq!(words(&Node::Pane(1).split(1, Dir::Row, 2)), ["왼쪽", "오른쪽"]);
+        assert_eq!(words(&Node::Pane(1).split(1, Dir::Col, 2).set_ratio(&[], 0.3)), ["위", "아래"]);
+        assert_eq!(words(&three()), ["왼쪽", "오른쪽 위", "오른쪽 아래"]);
+        assert_eq!(words(&three().split(1, Dir::Row, 4)), ["왼쪽", "가운데", "오른쪽 위", "오른쪽 아래"]);
+        // Four beside each other: two in the middle.
+        assert_eq!(words(&Node::Pane(1).split(1, Dir::Row, 2).split(1, Dir::Row, 3).split(2, Dir::Row, 4)), ["왼쪽", "가운데 1", "가운데 2", "오른쪽"]);
+        assert_eq!(three().place(9), "");
     }
 
     #[test]

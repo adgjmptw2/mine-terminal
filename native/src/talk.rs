@@ -28,7 +28,9 @@ const TICK: Duration = Duration::from_secs(1);
 const TICK_SAYING: Duration = Duration::from_millis(250);
 /// What happens within this long after a moment worth talking about goes into the same talk.
 const GATHER: Duration = Duration::from_secs(3);
-/// Between two talks of one room, and of any two.
+/// Claude's turn over, no more is coming.
+const GATHER_OVER: Duration = Duration::from_secs(1);
+/// Between two talks of one room while Claude is at work there, and of any two.
 const ROOM_GAP: Duration = Duration::from_secs(15);
 const ANY_GAP: Duration = Duration::from_secs(5);
 /// A test run waits a tenth of all these.
@@ -43,7 +45,10 @@ const PER_HOUR: usize = 60;
 const PER_RUN: u32 = 400;
 /// A session's last turn is still talked about when the panel opens this long after it (ms).
 const FRESH_MS: i64 = 30 * 60 * 1000;
-const ANSWER_WAIT: Duration = Duration::from_secs(45);
+const ANSWER_WAIT: Duration = Duration::from_secs(40);
+/// Asked to think little it takes 2 to 4 s, where it thought for up to 23 s over a hundred words.
+const LOW: &str = "#low";
+const LOW_WAIT: Duration = Duration::from_secs(25);
 const CHECK_WAIT: Duration = Duration::from_secs(25);
 /// After this many answers in a row that did not come: a rest.
 const FAILS: u32 = 3;
@@ -66,6 +71,16 @@ pub struct Live {
     pub pane: String,
     pub pid: u32,
     pub cwd: String,
+    /// The name its user gave it (`/rename`), as it may be shown; "" for none.
+    pub name: String,
+}
+
+/// What the panel is told.
+#[derive(Clone, Debug)]
+pub enum Heard {
+    State(State),
+    /// OpenCode is writing this session's lines now; None: no one's.
+    Asking(Option<String>),
 }
 
 /// Why the three talk or not: what the panel says.
@@ -93,6 +108,7 @@ enum Fail {
     Stopped,
     Tool,
     SignIn,
+    Late,
     Other(String),
 }
 
@@ -114,8 +130,8 @@ pub struct Talk {
 }
 
 impl Talk {
-    /// `model`: the user's pick, "" for mine's; `run`: this mine's run id; `send` hears of every change of state.
-    pub fn start(model: String, run: String, send: impl Fn(State) -> bool + Send + 'static) -> Talk {
+    /// `model`: the user's pick, "" for mine's; `run`: this mine's run id; `send` hears of every change.
+    pub fn start(model: String, run: String, send: impl Fn(Heard) -> bool + Send + 'static) -> Talk {
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let r = Room {
@@ -195,7 +211,7 @@ struct Room {
     run: String,
     model: String,
     state: State,
-    send: Box<dyn Fn(State) -> bool + Send>,
+    send: Box<dyn Fn(Heard) -> bool + Send>,
     tx: Sender<Cmd>,
     stop: Arc<AtomicBool>,
     told: HashMap<String, Told>,
@@ -220,9 +236,11 @@ struct Kept {
     count: u32,
     fails: u32,
     rest_until: Option<Instant>,
+    /// Models that cannot be asked to think little.
+    no_low: Vec<String>,
 }
 
-static KEPT: Mutex<Kept> = Mutex::new(Kept { good: None, stopped: false, connected: false, last_asked: None, asked: VecDeque::new(), count: 0, fails: 0, rest_until: None });
+static KEPT: Mutex<Kept> = Mutex::new(Kept { good: None, stopped: false, connected: false, last_asked: None, asked: VecDeque::new(), count: 0, fails: 0, rest_until: None, no_low: Vec::new() });
 
 fn kept() -> std::sync::MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(|e| e.into_inner())
@@ -297,7 +315,7 @@ impl Room {
 
     fn set(&mut self, st: State) {
         self.state = st.clone();
-        let _ = (self.send)(st);
+        let _ = (self.send)(Heard::State(st));
     }
 
     fn check(&mut self) {
@@ -428,7 +446,7 @@ impl Room {
             .map(|(id, t)| (id.clone(), t.clone()))
             .collect();
         for (session, t) in left {
-            let l = Live { session, dir: PathBuf::new(), folder: String::new(), pane: String::new(), pid: t.pid, cwd: t.repo };
+            let l = Live { session, dir: PathBuf::new(), folder: String::new(), pane: String::new(), pid: t.pid, cwd: t.repo, name: String::new() };
             for s in t.open.values() {
                 self.write(&l, json!({"actor": s.who, "kind": s.kind, "step_id": s.id, "status": "skipped", "summary": {"reason": "결과를 확인하지 못했어요"}}));
             }
@@ -486,7 +504,7 @@ impl Room {
 
     fn start_line(&self, f: &mut Follow) {
         (f.begun, f.over) = (true, false);
-        let title = if f.s.title.is_empty() { f.s.request.clone() } else { f.s.title.clone() };
+        let title = [&f.live.name, &f.s.named, &f.s.title].into_iter().find(|t| !t.is_empty()).unwrap_or(&f.s.request).clone();
         self.write(
             &f.live,
             json!({"actor": "claude", "kind": "start", "title": title, "turn": f.s.turn, "pane": f.live.pane, "mine_run": self.run, "claude_pid": f.live.pid.to_string()}),
@@ -590,7 +608,7 @@ impl Room {
                         if f.s.steps.is_empty() && !f.over {
                             self.done_line(f);
                         }
-                        f.due = Some(soon);
+                        f.due = Some(Instant::now() + paced(GATHER_OVER));
                     }
                     Act::Cut => {
                         if !f.over {
@@ -629,8 +647,12 @@ impl Room {
                 }
             }
         }
+        // What was done while the panel was closed goes nowhere, with a later question neither.
+        let keep = |s: &mut Session| s.keep_told(|turn| told.turns.iter().any(|t| t == turn), |step| told.open.contains_key(step));
         if f.s.turn.is_empty() {
             if f.s.request.is_empty() {
+                keep(&mut f.s);
+                f.s.forget();
                 return;
             }
             // Its line is further back than what was read.
@@ -639,13 +661,13 @@ impl Room {
         for (s, ok, sec) in &ended {
             self.end_line(f, s, *ok, *sec);
         }
-        let going = f.s.open || !f.s.steps.is_empty();
+        keep(&mut f.s);
+        // A step of an earlier turn does not make this one new.
+        let going = f.s.open || f.s.steps.iter().any(|s| s.turn == f.s.turn || s.turn.is_empty() || told.turns.contains(&f.s.turn));
         let known = told.turns.contains(&f.s.turn);
         (f.begun, f.over) = (!told.turns.is_empty(), told.done);
-        // What was done while the panel was closed goes nowhere, with a later question neither.
-        f.s.keep_before(|turn| told.turns.iter().any(|t| t == turn));
         if !known && !going && f.s.over_at.is_none_or(|t| now_utc() - t > FRESH_MS) {
-            f.s.untold = true;
+            f.s.forget();
             return;
         }
         if !known {
@@ -678,8 +700,9 @@ impl Room {
             }
             k.good.as_ref().is_none_or(|g| g.2.elapsed() >= STILL_GOOD)
         };
-        // Not before Claude has said something about it.
-        let ready = |f: &Follow| f.due.filter(|d| *d <= now && f.s.has_words() && f.out.is_empty() && f.talked.is_none_or(|t| now - t >= paced(ROOM_GAP)));
+        // Not before Claude has said something about it. A report does not wait for the talk just before it.
+        let gap = |f: &Follow| paced(if f.s.open { ROOM_GAP } else { ANY_GAP });
+        let ready = |f: &Follow| f.due.filter(|d| *d <= now && f.s.has_words() && f.out.is_empty() && f.talked.is_none_or(|t| now - t >= gap(f)));
         let Some(id) = self.follow.iter().filter_map(|(id, f)| Some((ready(f)?, id))).min().map(|x| x.1.clone()) else { return };
         if stale {
             return self.look_again();
@@ -692,6 +715,7 @@ impl Room {
         let (facts, cast) = f.s.facts(&recent, now_utc());
         f.asked = (f.s.turn.clone(), f.s.open);
         self.asking = true;
+        let _ = (self.send)(Heard::Asking(Some(id.clone())));
         {
             let mut k = kept();
             k.last_asked = Some(now);
@@ -699,14 +723,19 @@ impl Room {
             k.count += 1;
         }
         let (tx, model, stop) = (self.tx.clone(), model.to_string(), Arc::clone(&self.stop));
-        let _ = std::thread::Builder::new().name("talk-ask".into()).spawn(move || {
+        let asked = id.clone();
+        let started = std::thread::Builder::new().name("talk-ask".into()).spawn(move || {
             let r = ask(&model, &facts, &recent, &cast, &stop);
-            let _ = tx.send(Cmd::Answer(id, r));
+            let _ = tx.send(Cmd::Answer(asked, r));
         });
+        if let Err(e) = started {
+            self.answer(&id, Err(Fail::Other(e.to_string())));
+        }
     }
 
     fn answer(&mut self, session: &str, r: Result<Lines, Fail>) {
         self.asking = false;
+        let _ = (self.send)(Heard::Asking(None));
         let now = Instant::now();
         kept().last_asked = Some(now);
         let on = self.on();
@@ -729,7 +758,11 @@ impl Room {
                     f.due = Some(now);
                 }
                 // Told with the next answer that comes.
-                Err(_) => {
+                Err(e) => {
+                    if *e == Fail::Late {
+                        // Waited for long enough already.
+                        f.talked = None;
+                    }
                     f.s.give_back();
                     f.due = Some(now);
                 }
@@ -756,6 +789,7 @@ impl Room {
                 (k.connected, k.good) = (false, None);
                 None
             }
+            Err(Fail::Late) => Some("no answer in time".into()),
             Err(Fail::Other(why)) => Some(why),
         };
         crate::log(&format!("talk: {}", why.as_deref().unwrap_or("not signed in")));
@@ -984,12 +1018,19 @@ fn ask(model: &str, facts: &str, recent: &VecDeque<(String, String)>, cast: &[&s
     if !tm::model_ok(model) {
         return Err(Fail::Other("a model name that is none".into()));
     }
-    let args = format!("run -m {model} --agent mine-chat --format json --title mine-chat");
-    let r = run_any(&args, "--standalone --archived", facts, paced(ANSWER_WAIT), stop).map_err(|e| match e {
+    let run = |how: &str, wait: Duration| run_any(&format!("run -m {model}{how} --agent mine-chat --format json --title mine-chat"), "--standalone --archived", facts, paced(wait), stop);
+    let low = !model.contains('#') && !kept().no_low.iter().any(|m| m == model);
+    let mut r = if low { run(LOW, LOW_WAIT) } else { run("", ANSWER_WAIT) };
+    if low && r.as_ref().is_ok_and(no_low) {
+        // Refused before the model was asked anything: as it is, from now on.
+        kept().no_low.push(model.to_string());
+        r = run("", ANSWER_WAIT);
+    }
+    let r = r.map_err(|e| match e {
         RunFail::Stopped => Fail::Stopped,
         RunFail::Tool => Fail::Tool,
         RunFail::Missing => Fail::SignIn,
-        RunFail::Late => Fail::Other("no answer in time".into()),
+        RunFail::Late => Fail::Late,
         RunFail::Io(e) => Fail::Other(e),
     })?;
     let p = tm::printed(&r.out);
@@ -1003,6 +1044,15 @@ fn ask(model: &str, facts: &str, recent: &VecDeque<(String, String)>, cast: &[&s
         return Err(if sign_in { Fail::SignIn } else { Fail::Other(tm::scrub(error)) });
     }
     tm::lines_of(&p.text, recent, cast).ok_or_else(|| Fail::Other("an answer without lines".into()))
+}
+
+/// The model has no such level of thinking ("Variant unavailable for x: low"), or an OpenCode that knows no levels took
+/// it for a part of the name.
+fn no_low(r: &Ran) -> bool {
+    let p = tm::printed(&r.out);
+    let said = format!("{} {}", p.error, r.err).to_lowercase();
+    let refused = ["unavailable", "not found", "unknown", "invalid", "unsupported", "not supported"].iter().any(|w| said.contains(w));
+    !r.ok && !p.tool && p.text.is_empty() && refused && (said.contains("variant") || said.contains(LOW) && said.contains("not found"))
 }
 
 /// A session's log; `all`: looked for in every project's folder when it is not in its own.
@@ -1022,6 +1072,16 @@ fn session_log(l: &Live, all: bool) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refused_level_of_thinking_is_given_up() {
+        let no = |ok: bool, out: &str, err: &str| no_low(&Ran { ok, out: out.into(), err: err.into() });
+        let error = |m: &str| json!({"type": "error", "error": {"type": "provider.no-route", "message": m}}).to_string();
+        assert!(no(false, &error("Variant unavailable for opencode-go/deepseek-v4.1-flash: low"), ""));
+        assert!(no(false, "", "Error: Model not found: opencode-go/deepseek-v4.1-flash#low"));
+        assert!(!no(false, &error("429 Too Many Requests: opencode-go/deepseek-v4.1-flash#low"), ""));
+        assert!(!no(false, &error("401 Unauthorized"), "") && !no(true, "", "") && !no(false, "", "something broke"));
+    }
 
     #[test]
     fn asked_again_only_when_a_flag_was_refused() {
@@ -1089,13 +1149,14 @@ mod tests {
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         let _ = std::fs::remove_file(&log);
         let add = |mut v: Value| {
-            let s = now_utc() / 1000 % 86400;
-            v["timestamp"] = json!(format!("2026-12-28T{:02}:{:02}:{:02}.000Z", s / 3600, s / 60 % 60, s % 60));
+            let s = now_utc() / 1000;
+            let (y, m, d) = crate::resets_model::civil(s / 86400);
+            v["timestamp"] = json!(format!("{y}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z", s / 3600 % 24, s / 60 % 60, s % 60));
             writeln!(std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap(), "{v}").unwrap();
         };
         let tool = |id: &str, name: &str, input: Value| json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}});
         let (tx, rx) = channel();
-        let t = Talk::start(String::new(), "run".into(), move |s| tx.send(s).is_ok());
+        let t = Talk::start(String::new(), "run".into(), move |h| if let Heard::State(s) = h { tx.send(s).is_ok() } else { true });
         let ready = loop {
             match rx.recv_timeout(Duration::from_secs(60)).expect("no word of OpenCode") {
                 State::Checking => {}
@@ -1105,7 +1166,7 @@ mod tests {
         println!("{ready:?}");
         assert!(matches!(ready, State::Ready(_)));
         add(json!({"type": "user", "uuid": "u1", "origin": {"kind": "human"}, "message": {"content": "설정 창에서 글꼴 크기를 바꾸면 창이 잠깐 하얘지는데 고쳐줘. 비밀번호는 hunter2!!"}}));
-        t.live(vec![Live { session: "made-up".into(), dir: home.clone(), folder: "x".into(), pane: "1".into(), pid: 1, cwd: r"C:\work\app".into() }]);
+        t.live(vec![Live { session: "made-up".into(), dir: home.clone(), folder: "x".into(), pane: "1".into(), pid: 1, cwd: r"C:\work\app".into(), name: String::new() }]);
         // Until that many lines are said (a busy PC answers later).
         let said = || std::fs::read_to_string(events_path()).unwrap_or_default().matches("\"by\":\"opencode\"").count();
         let wait = |n: usize| {

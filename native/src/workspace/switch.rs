@@ -70,6 +70,8 @@ pub(crate) struct Session {
     pub busy: Option<bool>,
     /// When `status` last changed, on the agents' clock (agent_state::now_ms).
     pub changed: Option<f64>,
+    /// The name its user gave it (`/rename`); None: Claude Code's own title, or none.
+    pub name: Option<String>,
 }
 
 /// The note process `pid` (started at `started`, a FILETIME) keeps in config folder `dir`.
@@ -110,6 +112,7 @@ pub(crate) fn parse_note(text: &str, dir: &Path, pid: u32, started: u64, need_st
             let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as f64;
             Some(crate::agent_state::now_ms() - (epoch - t))
         }),
+        name: v.get("name").filter(|_| v.get("nameSource").and_then(Value::as_str) == Some("user")).and_then(Value::as_str).map(str::to_string),
     })
 }
 
@@ -627,6 +630,8 @@ mod tests {
         let n = parse_note(real, d, 35428, AT, true).unwrap();
         assert_eq!((n.busy, n.idle), (Some(true), false));
         assert!(n.changed.is_some(), "statusUpdatedAt read");
+        assert_eq!((n.name.as_deref(), &s.name), (Some("a"), &None));
+        assert_eq!(parse_note(&real.replace(r#""nameSource":"user""#, r#""nameSource":"auto""#), d, 35428, AT, true).unwrap().name, None, "not the user's");
         // No status (an older Claude Code): no word on its turn.
         let none = NOTE.replace(r#","status":"idle""#, "");
         assert_eq!(parse_note(&none, d, 35428, AT, true).unwrap().busy, None);

@@ -153,9 +153,10 @@ fn runs(s: &str) -> Vec<(usize, usize)> {
 /// cannot be told apart.
 fn secrets(s: &str) -> Vec<(usize, usize)> {
     const NAME: &str = r#"(?:pass(?:word|wd|phrase)?|pwd|secret|token|credential|authorization|(?:api|access)[ _-]?key|비밀번호|비번|암호|토큰|인증 ?키|API ?키)"#;
-    // A quote that is never closed goes on to the line's end.
-    const WORD: &str = r#"(?:"[^"\n]*(?:"\S*)?|'[^'\n]*(?:'\S*)?|\S+)"#;
-    const MORE: &str = r#"(?:\s+(?:"[^"\n]*(?:"\S*)?|'[^'\n]*(?:'\S*)?|[^\s가-힣ㄱ-ㅎㅏ-ㅣ]\S*))*"#;
+    // A quote that is never closed goes on to the line's end, and so does one with a quote in it (written twice, or
+    // after a backslash).
+    const WORD: &str = r#"(?:"(?:[^"\n]*(?:\\"|"")[^\n]*|[^"\n]*(?:"\S*)?)|'(?:[^'\n]*(?:\\'|'')[^\n]*|[^'\n]*(?:'\S*)?)|\S+)"#;
+    const MORE: &str = r#"(?:\s+(?:"(?:[^"\n]*(?:\\"|"")[^\n]*|[^"\n]*(?:"\S*)?)|'(?:[^'\n]*(?:\\'|'')[^\n]*|[^'\n]*(?:'\S*)?)|[^\s가-힣ㄱ-ㅎㅏ-ㅣ]\S*))*"#;
     static NAMES: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?i){NAME}")).unwrap());
     // How far after a name its ":" or "=" may stand, in letters.
     const FAR: usize = 28;
@@ -167,6 +168,7 @@ fn secrets(s: &str) -> Vec<(usize, usize)> {
     static SAID: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(&format!(r#"(?i)^["']?(?P<sure>\s*[은는이가을를]|\s+is)?\s+(?P<set>[:=：]\s*)?(?P<v>{WORD}{MORE})"#)).unwrap());
     static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)^[ _-]?key").unwrap());
+    static DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^["'(\[]*-[A-Za-z0-9_-]*$"#).unwrap());
     // The word after a scheme, whatever it is, and the two after "Authorization:".
     static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?-u:\b)(?:bearer\s+\S+|authorization["']?\s*[:=：]\s*\S+(?:\s+\S+)?)"#).unwrap());
     // A telephone or a card number, its parts written apart: not half of it.
@@ -211,16 +213,19 @@ fn secrets(s: &str) -> Vec<(usize, usize)> {
                 found.extend(re.captures(&s[from..]).and_then(|c| c.name("v")).map(|v| (from + v.start(), from + v.end())));
             }
         }
-        let flag = s[..n.start()].rsplit(char::is_whitespace).next().is_some_and(|w| w.contains("--"));
+        // "--password", "--db-password"; PowerShell's "-Password" too (not "-비밀번호 찾기", an item of a list).
+        let flag = s[..n.start()].rsplit(char::is_whitespace).next().is_some_and(|w| w.contains("--") || n.as_str().is_ascii() && DASH.is_match(w));
         // "secret key x", and "--password key": the key is the name's, or what follows it.
         for end in [Some(n.end()), KEY.find(rest).map(|k| n.end() + k.end())].into_iter().flatten() {
             if flag {
-                // Whatever comes after a flag is its value, "is" too.
-                found.extend(VALUE.captures(&s[end..]).and_then(|c| c.name("v")).filter(|v| v.start() > 0 && !korean(v.as_str())).map(|v| (end + v.start(), end + v.end())));
+                // Whatever comes after a flag is its value, "is" too, and a word in Korean.
+                let end = end + usize::from(s[end..].starts_with(['"', '\'']));
+                found.extend(VALUE.captures(&s[end..]).and_then(|c| c.name("v")).filter(|v| v.start() > 0).map(|v| (end + v.start(), end + v.end())));
             }
             let Some(c) = SAID.captures(&s[end..]) else { continue };
             let v = c.name("v").unwrap();
-            if c.name("set").is_some() || (flag || c.name("sure").is_some()) && !korean(v.as_str()) {
+            let sure = c.name("sure").is_some();
+            if c.name("set").is_some() || flag && !sure || (flag || sure) && !korean(v.as_str()) {
                 found.push((end + v.start(), end + v.end()));
             } else if let Some(w) =
                 // Only from what looks like a password on ("비밀번호 찾기 화면" and "token refresh" are ordinary words).
@@ -301,7 +306,11 @@ pub fn report(s: &str) -> (String, String) {
 /// cleaned of secrets yet.
 fn bare(s: &str, sep: char, max: usize) -> String {
     static BLOCKS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?s)```.*?(?:```|$)|<system-reminder>.*?(?:</system-reminder>|$)|<pasted_content[^>]*>.*?(?:</pasted_content[^>]*>|$)").unwrap()
+        // "~~~" is a fence only where a line begins with it ("좋아~~~ 이것도"), and one that is never closed only when no
+        // Korean follows it there. As long a one closes it, or a longer (the longest tried first: six count as more).
+        const OPEN: &str = r"^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*";
+        let closed: String = [6, 5, 4, 3].map(|n| format!(r"(?m:{OPEN}~{{{n},}}[^\n]*\n(?:.*?\n)??[ \t>]*~{{{n},}}[ \t]*\r?$)|")).concat();
+        Regex::new(&(format!(r"(?s){closed}(?m:{OPEN}~{{3,}}[^\n가-힣ㄱ-ㅎㅏ-ㅣ]*$).*") + r"|```.*?(?:```|$)|<system-reminder>.*?(?:</system-reminder>|$)|<pasted_content[^>]*>.*?(?:</pasted_content[^>]*>|$)")).unwrap()
     });
     static MARKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
     let s = BLOCKS.replace_all(s, " ");
@@ -341,6 +350,8 @@ pub struct Step {
     pub kind: &'static str,
     /// When it was asked (UTC, ms), as the session's log says.
     pub at: Option<i64>,
+    /// The turn it was asked in.
+    pub turn: String,
 }
 
 /// "계획을", "검수를", "도움을".
@@ -382,17 +393,30 @@ struct Said {
 /// talked about.
 #[derive(Clone, Default, Debug)]
 struct Before {
+    request: Of<String>,
+    /// Claude's report and what it asked.
+    report: Of<(String, String)>,
+    /// What Claude was at when the user wrote again.
+    doing: Of<String>,
+}
+
+/// Something, and the turn it belongs to: a turn the room does not know is not to be told with a later one.
+#[derive(Clone, Default, Debug, PartialEq)]
+struct Of<T> {
     turn: String,
-    request: String,
-    report: String,
-    asks: String,
-    /// What Claude was at when the user wrote again, and that turn.
-    doing: String,
-    doing_turn: String,
+    it: T,
+}
+
+/// Put in, or already there and now this turn's.
+fn put<T: PartialEq>(all: &mut Vec<Of<T>>, turn: &str, it: T) {
+    match all.iter_mut().find(|o| o.it == it) {
+        Some(o) => o.turn = turn.to_string(),
+        None => all.push(Of { turn: turn.to_string(), it }),
+    }
 }
 
 /// What facts used up: the news, who worked, the tools, Claude's words.
-type Used = (Vec<String>, Vec<&'static str>, u32, Said);
+type Used = (Vec<Of<String>>, Vec<Of<&'static str>>, u32, Said);
 
 /// A Claude Code session as its own log tells it.
 #[derive(Default, Debug)]
@@ -410,22 +434,23 @@ pub struct Session {
     pub cut: bool,
     /// Claude Code's own name for the session.
     pub title: String,
+    pub named: String,
     /// Asked and not back yet, oldest first.
     pub steps: Vec<Step>,
     /// Said since the last facts were taken, and the report the last turn ended with.
     said: Said,
     report: Said,
     before: Before,
-    /// This turn was over before the panel opened, and is not told: nothing of it goes with the next one.
-    pub untold: bool,
-    files: Vec<String>,
+    /// The turn in the log was not told, and is forgotten (`forget`), until the next request.
+    forgotten: bool,
+    files: Vec<Of<String>>,
     /// Edits asked for and not back yet: a tool call's id, the file.
-    edits: HashMap<String, String>,
+    edits: HashMap<String, Of<String>>,
     /// Tools used since the last facts were taken.
     pub tools: u32,
     /// What happened to steps since then.
-    news: Vec<String>,
-    worked: Vec<&'static str>,
+    news: Vec<Of<String>>,
+    worked: Vec<Of<&'static str>>,
     /// What the last facts used up, until their answer is shown (`shown`) or comes to nothing (`give_back`).
     used: Option<Used>,
 }
@@ -534,12 +559,17 @@ impl Session {
         let at = utc_ms(st(v, "timestamp"));
         let content = v.get("message").and_then(|m| m.get("content"));
         match st(v, "type") {
+            // The name the user gave it (Claude Code's own title goes on being written after it).
+            "custom-title" => {
+                self.named = plain(st(v, "customTitle"), 60);
+                Vec::new()
+            }
             "ai-title" => {
                 self.title = plain(st(v, "aiTitle"), 60);
                 Vec::new()
             }
             // The request, for a log so long that its own line is not in what was read.
-            "last-prompt" if self.turn.is_empty() => {
+            "last-prompt" if self.turn.is_empty() && !self.forgotten => {
                 self.request = plain(st(v, "lastPrompt"), 160);
                 Vec::new()
             }
@@ -561,9 +591,8 @@ impl Session {
                                     let ok = !p.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                                     if let Some(file) = self.edits.remove(st(p, "tool_use_id"))
                                         && ok
-                                        && !self.files.contains(&file)
                                     {
-                                        self.files.push(file);
+                                        put(&mut self.files, &file.turn, file.it);
                                     }
                                     out.extend(self.step_over(st(p, "tool_use_id"), ok, at));
                                 }
@@ -632,7 +661,7 @@ impl Session {
                 out
             }
             // Written after every turn: the end of one whose last message had no words.
-            "system" if st(v, "subtype") == "turn_duration" && self.open && !self.turn.is_empty() => {
+            "system" if st(v, "subtype") == "turn_duration" && self.open => {
                 self.open = false;
                 self.over_at = at;
                 vec![Act::Over]
@@ -665,18 +694,23 @@ impl Session {
         };
         let midway = midway && self.open && !self.cut;
         let report = std::mem::take(&mut self.report);
-        let request = cut(&self.request, 120);
+        let of = self.turn.clone();
+        let request = Of { turn: of.clone(), it: cut(&self.request, 120) };
+        let told = !report.text.is_empty();
+        let report = Of { turn: of, it: (cut(&report.text, 300), report.asks) };
         if midway {
             // What the turn began with (an answer to a question, it may be) still holds.
-            (self.before.doing, self.before.doing_turn) = (request, self.turn.clone());
-            if !report.text.is_empty() {
-                (self.before.report, self.before.asks) = (cut(&report.text, 300), report.asks);
+            self.before.doing = request;
+            if told {
+                self.before.report = report;
             }
-        } else if std::mem::take(&mut self.untold) {
+        } else if self.cut {
+            // The user stopped it: it goes nowhere, with the next one neither.
             self.before = Before::default();
         } else {
-            self.before = Before { turn: self.turn.clone(), request, report: cut(&report.text, 300), asks: report.asks, ..Default::default() };
+            self.before = Before { request, report, ..Default::default() };
         }
+        self.forgotten = false;
         self.turn = st(v, "uuid").to_string();
         self.request = plain(words, 160);
         self.from_room = from_room;
@@ -708,7 +742,7 @@ impl Session {
                 }
                 let file = scrub(path.rsplit(['/', '\\']).next().unwrap_or(""));
                 if !file.is_empty() {
-                    self.edits.insert(st(p, "id").to_string(), file);
+                    self.edits.insert(st(p, "id").to_string(), Of { turn: self.turn.clone(), it: file });
                 }
             }
             "Bash" | "PowerShell" => {
@@ -717,9 +751,9 @@ impl Session {
                     if self.steps.iter().any(|s| s.id == id) {
                         continue;
                     }
-                    let step = Step { id, who, kind, at };
+                    let step = Step { id, who, kind, at, turn: self.turn.clone() };
                     self.steps.push(step.clone());
-                    self.news.push(format!("클로드가 {}에게 {} 부탁함", name_of(who), object(kind)));
+                    self.news.push(Of { turn: self.turn.clone(), it: format!("클로드가 {}에게 {} 부탁함", name_of(who), object(kind)) });
                     out.push(Act::Begin(step));
                 }
             }
@@ -739,20 +773,41 @@ impl Session {
             .map(|s| {
                 let sec = s.at.zip(at).map(|(a, z)| ((z - a) / 1000).max(0));
                 let took = sec.map_or(String::new(), |n| if n >= 60 { format!(" ({}분 {}초 걸림)", n / 60, n % 60) } else { format!(" ({n}초 걸림)") });
-                self.news.push(if ok { format!("{}가 {} 끝냄{took}", name_of(s.who), object(s.kind)) } else { format!("{}가 {} 맡았는데 도중에 실패함", name_of(s.who), object(s.kind)) });
-                if ok && !self.worked.contains(&s.who) {
-                    self.worked.push(s.who);
+                let it = if ok { format!("{}가 {} 끝냄{took}", name_of(s.who), object(s.kind)) } else { format!("{}가 {} 맡았는데 도중에 실패함", name_of(s.who), object(s.kind)) };
+                self.news.push(Of { turn: s.turn.clone(), it });
+                if ok {
+                    put(&mut self.worked, &s.turn, s.who);
                 }
                 Act::End(s, ok, sec)
             })
             .collect()
     }
 
-    /// What came before goes with this turn only when it was told (`known`: is that turn in the room?).
-    pub fn keep_before(&mut self, known: impl Fn(&str) -> bool) {
-        let b = std::mem::take(&mut self.before);
-        let (doing, doing_turn) = if known(&b.doing_turn) { (b.doing, b.doing_turn) } else { Default::default() };
-        self.before = if known(&b.turn) { Before { doing, doing_turn, ..b } } else { Before { doing, doing_turn, ..Default::default() } };
+    /// What was before this turn goes with it only when it was told (`known`: is that turn in the room?; `shown`: is
+    /// that step at work there?).
+    pub fn keep_told(&mut self, known: impl Fn(&str) -> bool, shown: impl Fn(&str) -> bool) {
+        fn or_none<T: Default>(o: &mut Of<T>, known: impl Fn(&str) -> bool) {
+            if !known(&o.turn) {
+                *o = Of::default();
+            }
+        }
+        or_none(&mut self.before.request, &known);
+        or_none(&mut self.before.report, &known);
+        or_none(&mut self.before.doing, &known);
+        // Of a turn whose own line is further back than what was read, no more is known than this.
+        let long = self.turn.starts_with("long:");
+        let keep = |turn: &str| if turn.is_empty() { long } else { turn == self.turn || known(turn) };
+        self.files.retain(|o| keep(&o.turn));
+        self.edits.retain(|_, o| keep(&o.turn));
+        self.news.retain(|o| keep(&o.turn));
+        self.worked.retain(|o| keep(&o.turn));
+        self.steps.retain(|s| keep(&s.turn) || shown(&s.id));
+    }
+
+    /// The turn so far is not to be told, with what comes after it neither: what goes on from here may be. (Steps still
+    /// at work stay: `keep_told` has been through them.)
+    pub fn forget(&mut self) {
+        *self = Session { title: std::mem::take(&mut self.title), named: std::mem::take(&mut self.named), steps: std::mem::take(&mut self.steps), forgotten: true, ..Default::default() };
     }
 
     /// Claude's words not talked about yet are not to be any more.
@@ -774,7 +829,7 @@ impl Session {
         let later = std::mem::replace(&mut self.news, news);
         self.news.extend(later);
         for w in worked {
-            if !self.worked.contains(&w) {
+            if !self.worked.iter().any(|o| o.it == w.it) {
                 self.worked.push(w);
             }
         }
@@ -795,7 +850,7 @@ impl Session {
     fn cast(&self, recent: &VecDeque<(String, String)>) -> Vec<&'static str> {
         let others = ["chatgpt", "gemini"];
         let mut cast = vec!["claude"];
-        cast.extend(others.into_iter().filter(|w| self.worked.contains(w)));
+        cast.extend(others.into_iter().filter(|w| self.worked.iter().any(|o| o.it == *w)));
         if cast.len() == 1 && self.said.last {
             let last = |w: &str| recent.iter().rposition(|(a, _)| a == w);
             cast.extend(others.into_iter().min_by_key(|w| last(w)));
@@ -809,7 +864,7 @@ impl Session {
         let mut f = vec!["[사실]".to_string()];
         self.give_back();
         let b = &self.before;
-        for (what, words) in [("앞 차례에 사용자가 한 말", &b.request), ("앞 차례에 클로드가 한 보고", &b.report), ("앞 차례에 클로드가 물은 것", &b.asks), ("그 전부터 하던 일", &b.doing)] {
+        for (what, words) in [("앞 차례에 사용자가 한 말", &b.request.it), ("앞 차례에 클로드가 한 보고", &b.report.it.0), ("앞 차례에 클로드가 물은 것", &b.report.it.1), ("그 전부터 하던 일", &b.doing.it)] {
             if !words.is_empty() {
                 f.push(format!("- {what}: {words}"));
             }
@@ -821,9 +876,9 @@ impl Session {
         let cast = self.cast(recent);
         self.used = Some((self.news.clone(), self.worked.clone(), self.tools, self.said.clone()));
         let old = self.news.len().saturating_sub(MAX_NEWS);
-        f.extend(self.news.drain(..).skip(old).map(|n| format!("- {n}")));
+        f.extend(self.news.drain(..).skip(old).map(|n| format!("- {}", n.it)));
         if !self.files.is_empty() {
-            let names = self.files.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            let names = self.files.iter().take(3).map(|o| o.it.as_str()).collect::<Vec<_>>().join(", ");
             f.push(format!("- 클로드가 지금까지 고친 파일 {}개: {names}{}", self.files.len(), if self.files.len() > 3 { " 등" } else { "" }));
         }
         let said = std::mem::take(&mut self.said);
@@ -846,7 +901,7 @@ impl Session {
             (false, true) => "- 클로드는 이번 차례를 마침".into(),
         });
         let mut who = vec!["claude"];
-        who.append(&mut self.worked);
+        who.extend(self.worked.drain(..).map(|o| o.it));
         f.push(format!("[일한 사람] {}", who.join(", ")));
         f.push(format!("[말할 사람] {}", cast.join(", ")));
         if !recent.is_empty() {
@@ -1031,7 +1086,7 @@ pub fn told(all: &mut HashMap<String, Told>, v: &Value) {
                     "review" => "review",
                     _ => "help",
                 };
-                t.open.insert(id.clone(), Step { id, who, kind, at: None });
+                t.open.insert(id.clone(), Step { id, who, kind, at: None, turn: String::new() });
             } else {
                 t.open.remove(&id);
             }
@@ -1141,35 +1196,136 @@ mod tests {
 
     #[test]
     fn what_was_done_with_the_panel_closed_stays_here() {
-        let turn = |untold: bool, known: bool| {
+        let queued = |id: &str, text: &str| json!({"type": "attachment", "uuid": id, "attachment": {"type": "queued_command", "prompt": text, "commandMode": "prompt", "origin": {"kind": "human"}}});
+        let notice = json!({"type": "user", "message": {"content": "<task-notification>\n<tool-use-id>t0</tool-use-id>\n<status>completed</status>\n</task-notification>"}});
+        let edit = |id: &str, f: &str| json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": id, "name": "Edit", "input": {"file_path": f}}]}});
+        let done = |id: &str| json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "x"}]}});
+        let facts = |s: &mut Session| s.facts(&VecDeque::new(), NOW).0;
+        let turn = |forget: bool| {
             let mut s = Session::default();
             s.take(&user("u0", "더 옛날 일"));
             s.take(&says("더 옛날 보고", "end_turn"));
             s.take(&user("u1", "비공개 일"));
             s.take(&says("비공개 보고. 더 할까요?", "end_turn"));
-            s.keep_before(|t| known && t == "u0");
-            s.untold = untold;
+            if forget {
+                s.forget();
+            }
+            s
+        };
+        for forget in [true, false] {
+            let mut s = turn(forget);
             s.take(&user("u2", "새 일"));
             s.take(&says("시작해요.", "tool_use"));
-            s.facts(&VecDeque::new(), NOW).0
+            assert_eq!(facts(&mut s).contains("비공개"), !forget);
+        }
+        // Forgotten, then something it had left running ends: what Claude says from here on is told, nothing older, not
+        // by the log's own line of the last request either; and it ends without a word too.
+        let mut s = turn(true);
+        s.take(&json!({"type": "last-prompt", "lastPrompt": "비공개 일"}));
+        // The user's own name for the session holds, however often Claude Code writes its title again.
+        for v in [json!({"type": "custom-title", "customTitle": "마인챗"}), json!({"type": "ai-title", "aiTitle": "자동 제목"})] {
+            s.take(&v);
+        }
+        s.forget();
+        assert_eq!((s.named.as_str(), s.title.as_str()), ("마인챗", "자동 제목"));
+        s.take(&notice);
+        assert!(s.open);
+        s.take(&says("뒤의 일이 끝났어요.", "tool_use"));
+        s.take(&queued("u2", "새 일"));
+        s.take(&says("시작해요.", "tool_use"));
+        let f = facts(&mut s);
+        assert!(!f.contains("비공개") && !f.contains("옛날") && f.contains("새 일"), "{f}");
+        let mut s = turn(true);
+        s.take(&notice);
+        assert_eq!(s.take(&json!({"type": "system", "subtype": "turn_duration"})), [Act::Over]);
+        assert!(!s.open && s.turn.is_empty());
+        // The room knows u0; u1 was made, reported and gone on with while the panel was closed.
+        let mut s = turn(false);
+        s.take(&notice);
+        s.take(&queued("u2", "새 일"));
+        s.keep_told(|t| t == "u0", |_| false);
+        s.take(&says("시작해요.", "tool_use"));
+        let f = facts(&mut s);
+        assert!(!f.contains("비공개") && f.contains("새 일"), "{f}");
+        // Files, and who worked: those of the turn that is told, and of those before it that were. One that both
+        // changed is this turn's too.
+        let work = || {
+            let mut s = Session::default();
+            s.take(&user("u1", "비공개 일"));
+            s.take(&bash("t0", "2026-12-28T01:00:00.000Z", "agy -p x", "Plan it"));
+            for v in [done("t0"), edit("a", "C:/w/hidden.rs"), done("a"), edit("b", "C:/w/both.rs"), done("b"), edit("c", "C:/w/late.rs"), queued("u2", "새 일"), done("c")] {
+                s.take(&v);
+            }
+            for v in [edit("d", "C:/w/both.rs"), done("d"), edit("e", "C:/w/new.rs"), done("e"), says("고쳤어요.", "tool_use")] {
+                s.take(&v);
+            }
+            s
         };
-        assert!(!turn(true, false).contains("비공개") && turn(false, false).contains("비공개 보고"));
+        let mut s = work();
+        s.keep_told(|_| false, |_| false);
+        let (f, cast) = s.facts(&VecDeque::new(), NOW);
+        assert!(f.contains("파일 2개: both.rs, new.rs") && !f.contains("제미나이") && cast == ["claude"], "{f}");
+        for open in [false, true] {
+            let mut s = work();
+            if !open {
+                s.keep_told(|t| t == "u1", |_| false);
+            }
+            let (f, cast) = s.facts(&VecDeque::new(), NOW);
+            assert!(f.contains("파일 4개: hidden.rs, both.rs, late.rs 등") && f.contains("제미나이가 계획을 끝냄") && cast == ["claude", "gemini"], "{f}");
+        }
+        // Stopped by the user: not told with the next one.
+        let mut s = Session::default();
+        for v in [user("u1", "비공개 일"), says("비공개 보고", "end_turn"), json!({"type": "user", "message": {"content": "[Request interrupted by user]"}}), user("u2", "새 일"), says("시작해요.", "tool_use")] {
+            s.take(&v);
+        }
+        assert!(!facts(&mut s).contains("비공개"));
+        // The request's own line is further back than what was read.
+        let mut s = Session::default();
+        for v in [edit("a", "C:/w/a.rs"), done("a"), says("고쳤어요.", "tool_use")] {
+            s.take(&v);
+        }
+        s.turn = "long:x".into();
+        s.keep_told(|_| false, |_| false);
+        assert!(facts(&mut s).contains("a.rs"));
+        // And over, when it ended without a word.
+        let mut s = Session::default();
+        for v in [json!({"type": "last-prompt", "lastPrompt": "긴 일"}), edit("a", "C:/w/a.rs"), json!({"type": "system", "subtype": "turn_duration", "timestamp": "2026-12-28T01:00:00.000Z"})] {
+            s.take(&v);
+        }
+        assert!(!s.open && s.over_at.is_some());
+        // Asked with the panel closed, and back (or not yet) in the turn that is told: that turn's no more than its
+        // files; unless the room shows it at work.
+        let asked = || {
+            let mut s = Session::default();
+            for v in [user("u1", "비공개 일"), bash("t9", "2026-12-28T01:00:00.000Z", "codex exec x", "Review it"), queued("u2", "새 일")] {
+                s.take(&v);
+            }
+            s
+        };
+        let mut s = asked();
+        s.take(&done("t9"));
+        s.keep_told(|_| false, |_| false);
+        assert!(s.news.is_empty() && s.worked.is_empty());
+        for shown in [false, true] {
+            let mut s = asked();
+            s.keep_told(|_| false, |id| shown && id == "t9:chatgpt");
+            assert_eq!(s.steps.len(), usize::from(shown));
+        }
         let mut s = Session::default();
         for v in [user("u0", "옛날 일"), says("옛날 보고", "end_turn"), user("u1", "지금 일"), says("봅니다.", "tool_use")] {
             s.take(&v);
         }
-        s.keep_before(|t| t == "u0");
+        s.keep_told(|t| t == "u0", |_| false);
         assert!(s.facts(&VecDeque::new(), NOW).0.contains("옛날 보고"));
-        s.keep_before(|_| false);
+        s.keep_told(|_| false, |_| false);
         s.take(&says("보는 중.", "tool_use"));
         assert!(!s.facts(&VecDeque::new(), NOW).0.contains("옛날"));
         // Nor what Claude was at when the next request was written, all of it with the panel closed.
-        let queued = json!({"type": "attachment", "uuid": "u2", "attachment": {"type": "queued_command", "prompt": "하나 더", "commandMode": "prompt", "origin": {"kind": "human"}}});
         for known in [false, true] {
             let mut s = Session::default();
             s.take(&user("u1", "비공개 일"));
-            assert_eq!(s.take(&queued), [Act::Asked]);
-            s.keep_before(|t| known && t == "u1");
+            assert_eq!(s.take(&queued("u2", "하나 더")), [Act::Asked]);
+            s.keep_told(|t| known && t == "u1", |_| false);
             s.take(&says("봅니다.", "tool_use"));
             assert_eq!(s.facts(&VecDeque::new(), NOW).0.contains("비공개"), known);
         }
@@ -1232,9 +1388,9 @@ mod tests {
         assert_eq!(s.cast(&said(&["chatgpt", "claude", "gemini", "user"])), ["claude", "chatgpt"]);
         s.said.last = false;
         assert_eq!(s.cast(&said(&[])), ["claude"], "on the way");
-        s.worked = vec!["gemini"];
+        put(&mut s.worked, "u1", "gemini");
         assert_eq!(s.cast(&said(&["gemini"])), ["claude", "gemini"], "whose work came back");
-        s.worked = vec!["gemini", "chatgpt"];
+        put(&mut s.worked, "u1", "chatgpt");
         assert_eq!(s.cast(&said(&[])), ["claude", "chatgpt", "gemini"]);
     }
 
@@ -1425,6 +1581,24 @@ mod tests {
         let p = plain("## 끝\n**고쳤어요** `a.rs`\n```rust\nlet key = 1;\n```\n| 표 | x |\n[글](http://a.b/c)", 200);
         assert_eq!(p, "끝 고쳤어요 a.rs 글");
         assert_eq!(plain("`a.rs`와 `b.rs`를 고치고 `rm -rf /x --key 1`을 돌림", 200), "a.rs와 b.rs를 고치고 을 돌림");
+        // After a flag whatever comes is its value; PowerShell writes one dash.
+        for x in ["mysql --password 단풍 로 접속", "--password 단풍나무", "--password=단풍", "--db-password 단풍 --user bob", "\"--password\" 단풍", "Connect -Password maple", "x -Password 단풍", "x (-Token maple)", "x -DbPassword maple", "--secret-key 단풍", "x -Password 'It''s 단풍'", "x -Password \"a\"\"b 단풍\"", r#"x --password "a\" 단풍" 로"#, r"password='a\' 단풍'", "\"--password\" is maple --user bob"] {
+            for s in [scrub(x), plain(x, 200)] {
+                assert!(!s.contains("단풍") && !s.contains("maple"), "{x} -> {s}");
+            }
+        }
+        assert!(!scrub("\"--password\" is --user bob").contains("is"));
+        for same in ["--password를 바꾸는 화면", "refresh-token logic", "reset-password 화면", "-비밀번호 찾기 화면", "x -PassThru 결과 보기"] {
+            assert_eq!(scrub(same), same);
+        }
+        // "~~~" around code, however it stands there; in a sentence it is none.
+        for x in ["가\n~~~\nhidden\n~~~\n나", "가\r\n~~~rust\r\nhidden\r\n~~~\r\n나", "가\n  ~~~ js 예시\nhidden\n  ~~~~\n나", "> ~~~\n> hidden\n> ~~~\n나 가", "- ~~~sh\n  hidden\n  ~~~\n나 가", "- > ~~~sh\n  > hidden\n  > ~~~\n나 가", "1. - ~~~\nhidden\n~~~\n나 가", "가\n~~~~\n```\n~~~\nhidden\n```\n~~~~\n나", "가\n~~~~~\n~~~\nhidden\n~~~~\nhidden\n~~~~~~\n나", "나 가\n~~~\nhidden 한글", "나 가\n~~~", "가\n~~~\n~~~\n나", "가\n~~~\nhidden\n```\nhidden\n~~~\n나", "가\n~~~\n좋아~~~ hidden\n~~~\n나"] {
+            let p = plain(x, 200);
+            assert!(!p.contains("hidden") && p.contains('나') && p.contains('가') && !p.contains('~'), "{x:?} -> {p}");
+        }
+        for same in ["좋아~~~ 이것도 해줘", "~~~ 이것도 해줘", "~~지운 글~~ 남은 글"] {
+            assert_eq!(plain(same, 200), same);
+        }
         assert!(!plain("--password maple 로 접속\n- --password maple", 200).contains("maple"));
         assert_eq!(plain("- 하나\n  * 둘\n> ## 셋\n-5도", 200), "하나 둘 셋 -5도");
         assert_eq!(plain("<system-reminder>비밀</system-reminder>안녕", 50), "안녕");

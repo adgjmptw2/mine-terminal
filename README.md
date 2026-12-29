@@ -85,12 +85,16 @@ Rust(`x86_64-pc-windows-gnu`) + [wry](https://github.com/tauri-apps/wry)·[tao](
 
 - 오른쪽 패널(탭 줄의 세 점 단추, 팔레트 "파이프라인", 단축키는 비어 있음 — 설정에서 지정): mine 탭의 Claude Code가 하는
   일을 Claude·ChatGPT·Gemini가 단톡방처럼 이야기함. Claude Code 세션 하나가 방 하나. 사이드 채팅과는 한 번에 하나만 열림.
+- 방 이름은 세션 이름(Claude Code에서 `/rename`으로 바꾸면 2초 안에 따라감). 켜진 방에는 그 칸의 자리(`2번째 탭 · 왼쪽`)와
+  `지금 칸` 표시가 붙고, 방 안의 `칸으로`를 누르면 그 칸으로 감. 끝난 세션의 방은 아래 `지난 방`에 모임.
 - **OpenCode가 연결됐을 때만 이야기함.** 따로 깔 스크립트는 없음. 연결하기: `winget install Anomaly.OpenCode`, 그다음
   `opencode auth login`, 패널에서 "다시 확인". 연결 전에는 할 일을 알려 주는 카드만 보이고 아무것도 기록하지 않음.
 - 하는 법: 패널이 열려 있는 동안만 그 Claude Code의 세션 기록(`~\.claude\projects`)에서 새로 늘어난 줄을 보고(1초마다 크기만
   확인), 부탁받은 때·다른 AI에게 맡긴 일(`codex exec`, `agy -p`, `gemini -p`)이 끝난 때·차례가 끝난 때 OpenCode에 대사를
   물음. 그 일로 Claude가 사용자에게 한 말이 있을 때만 묻고, 대사는 그 말과 내용이 같아야 함. 도중에는 Claude와 일을 끝낸 AI만,
   보고가 나오면 다른 AI도 한 줄 보탬. 긴 일은 4분마다 한 번. 1시간에 60번, mine을 한 번 켠 동안 400번까지. 패널을 닫으면 읽기도 묻기도 멈춤.
+  답을 빨리 받으려고 모델에 생각을 줄여 달라고 함(`모델#low`, 그런 것이 없는 모델은 그대로). 패널을 닫은 동안 끝난 일은 보내지
+  않음(열 때 아직 하는 중이거나 끝난 지 30분이 안 된 마지막 차례만 이야기함).
 - **OpenCode로 가는 것**: 부탁한 말의 앞부분(160자), Claude가 마지막에 한 말의 앞부분(도중의 말 240자, 차례를 마친 보고 700자)과
   끝에 물은 것(220자), 바로 앞 차례의 같은 것(부탁 120자, 보고 300자, 물은 것), 고친 파일 이름, 누가 무엇을 맡아 얼마나
   걸렸는지, 방의 직전 대사. 코드·명령·파일 내용은 보내지 않고, 비밀번호·키·메일·전화번호로 보이는 것과 사용자 폴더 이름은
@@ -239,7 +243,7 @@ node --test ui/tests/*.mjs     # 페이지 (화면 없는 부분)
 | `statusbar` | 상태줄 설정·팔레트 전환, ⚠가 고리로 옮김 | `ANTHROPIC_API_KEY=<아무 값>` |
 | `chat` | 사이드 채팅: 답·권한·질문 카드·중지·이어 하기, Codex, 비밀 질문 | `NOOK_CHAT_CMD_CLAUDE=node tests\fixtures\fake-claude-chat.mjs`, `NOOK_CHAT_CMD_CODEX=node tests\fixtures\fake-codex-chat.mjs` |
 | `pipeline` | 파이프라인 패널(단톡방): 작업 목록·안 읽음 점·말풍선·입력 중 표시·브리프 읽기·채팅과 번갈아·닫으면 읽기 멈춤 | `NOOK_PIPELINE_EVENTS=<tests\fixtures\pipeline\events.template.jsonl의 {DIR}를 그 폴더로, {NOW}를 지금 시각(yyyy-MM-dd HH:mm:ss)으로 바꾼 파일>` |
-| `talk`(mine-native) | 단톡방이 스크립트 없이 이야기함: 연결 전·후, 가려서 보내기, 셋의 대사, 실패하면 쉼, 닫으면 멈춤 | `native\scripts\regress.ps1 -Only talk`(가짜 Claude와 `tests\fixtures\fake-opencode.mjs`) |
+| `talk`(mine-native) | 단톡방이 스크립트 없이 이야기함: 연결 전·후, 가려서 보내기, 셋의 대사, 실패하면 쉼, 닫으면 멈춤, 바꾼 이름과 칸 자리 | `native\scripts\regress.ps1 -Only talk`(가짜 Claude와 `tests\fixtures\fake-opencode.mjs`) |
 | `tracks`(mine-native) | 오케스트레이션 표시: 기본은 꺼짐, 켜면 설정에 남음, 두 모양, 칸을 옮기면 그 세션 것으로, 셸·홈에서는 모두 합쳐서, 누가 정했는지, 끄면 남는 것 없음 | `native\scripts\regress.ps1 -Only tracks`(가짜 Claude 두 개) |
 | `idle3` | 탭 3개로 쉬기(끝나지 않음) | `scripts\measure.ps1`용 |
 
