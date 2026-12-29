@@ -42,11 +42,13 @@ pub struct Panel {
     was_on: bool,
     /// Claude Code is not handed the settings.
     apart: bool,
+    /// The session shown works by settings from before the last change.
+    behind: bool,
 }
 
 impl Panel {
     pub fn new(was_on: bool) -> Panel {
-        Panel { was_on, apart: false, day: false, room: true, run: None, dirs: Vec::new(), parts: Parts::new(), pane: None, session: None, view: None }
+        Panel { was_on, apart: false, behind: false, day: false, room: true, run: None, dirs: Vec::new(), parts: Parts::new(), pane: None, session: None, view: None }
     }
 }
 
@@ -102,6 +104,7 @@ impl Workspace {
             self.close_programs(cx);
             self.save_soon(cx);
         }
+        self.orch_noted();
         self.tracks_sync(cx);
         if on {
             self.orch_look(cx);
@@ -190,9 +193,11 @@ impl Workspace {
             None => self.tracks.parts.values().collect(),
         };
         let crew = self.orch_crew();
+        let behind = session.as_ref().and_then(|id| self.tracks.parts.get(id)).is_some_and(|p| self.orch_behind(p));
         let v = Some(view(parts.into_iter(), now_utc(), crate::resets_model::local_offset(), span, &crew));
         self.tracks.apart = crew.apart;
-        let new = v != self.tracks.view || session != self.tracks.session;
+        let new = v != self.tracks.view || session != self.tracks.session || behind != self.tracks.behind;
+        self.tracks.behind = behind;
         (self.tracks.view, self.tracks.session) = (v, session);
         new
     }
@@ -207,6 +212,10 @@ impl Workspace {
     }
 
     /// (whose: a session's id or None for all, what is drawn), for a smoke.
+    pub fn tracks_behind(&self) -> bool {
+        self.tracks.behind
+    }
+
     pub fn tracks_state(&self) -> (Option<String>, Option<View>) {
         (self.tracks.session.clone(), self.tracks.view.clone())
     }
@@ -276,15 +285,20 @@ impl Workspace {
         let head = div().flex().justify_between().pb(px(9.)).text_size(px(12.)).text_color(muted).child("오케스트레이션").child(whose);
         let axis = div().relative().flex().justify_between().text_size(px(11.)).text_color(muted).child(v.start.clone()).child("지금");
         // The settings are not Claude Code's yet: said here, where they would be seen at work.
-        let apart = self.tracks.apart.then(|| {
+        let apart = if self.tracks.apart {
+            Some((c().accent, "설정이 Claude에 연결되지 않음"))
+        } else {
+            self.tracks.behind.then_some((c().muted, "이 Claude는 바뀌기 전 설정 그대로"))
+        };
+        let apart = apart.map(|(color, text)| {
             div()
                 .id("tracks-apart")
                 .pb(px(9.))
                 .text_size(px(12.))
-                .text_color(hex(c().accent))
+                .text_color(hex(color))
                 .cursor_pointer()
                 .hover(|s| s.text_color(hex(c().fg)))
-                .child("설정이 Claude에 연결되지 않음")
+                .child(text)
                 .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.open_settings(Some("orchestration"), window, cx)))
         });
         let out = div().id("tracks").flex_none().flex().flex_col().px(px(6.)).child(head).children(apart);

@@ -27,8 +27,8 @@ pub(super) enum Field {
     Model(&'static str),
 }
 
-const FIELDS: [Field; 7] =
-    [Field::Font, Field::Start, Field::Model("plan_model"), Field::Model("review_model"), Field::Model("review2_model"), Field::Model("critic_model"), Field::Model("chat_model")];
+const FIELDS: [Field; 8] =
+    [Field::Font, Field::Start, Field::Model("plan_model"), Field::Model("review_model"), Field::Model("astra_model"), Field::Model("review2_model"), Field::Model("critic_model"), Field::Model("chat_model")];
 
 pub(super) struct SettingsWin {
     section: &'static str,
@@ -69,14 +69,16 @@ impl Workspace {
             let empty = match field {
                 Field::Font => "",
                 Field::Start => "사용자 폴더",
-                Field::Model("chat_model") => "알아서 고름",
-                Field::Model(_) => "도구가 고름",
+                Field::Model(_) => "모델 이름",
             };
             let input = cx.new(|cx| TextInput::new(&self.field_saved(field), empty, window, cx));
             inputs.push((field, input.clone()));
             subs.push(cx.subscribe_in(&input, window, move |ws, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Submit { .. } => {
                     ws.commit_field(field, window, cx);
+                    if matches!(field, Field::Model(_)) {
+                        ws.orch_typed(cx);
+                    }
                     ws.settings_focus_self(window, cx);
                 }
                 // The typing undone, the keyboard back on the window (the next Esc closes it).
@@ -143,6 +145,8 @@ impl Workspace {
                     "plan_model" => &o.plan_model,
                     "review_model" => &o.review_model,
                     "review2_model" => &o.review2_model,
+                    // (The reviewer's, as a hook of the user's own knows it.)
+                    "astra_model" => &o.astra_model,
                     "critic_model" => &o.critic_model,
                     _ => &o.chat_model,
                 }

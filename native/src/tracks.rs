@@ -123,6 +123,9 @@ pub struct Mark {
 pub struct Part {
     pub runs: Vec<Run>,
     pub marks: Vec<Mark>,
+    /// When it last began (/clear and /resume are beginnings, too), as its hooks were run: what a hook of the user's
+    /// own told it is from then. None: not seen.
+    pub began: Option<i64>,
 }
 
 fn st<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -384,6 +387,7 @@ impl Reader {
         let message = v.get("message");
         let content = message.and_then(|m| m.get("content"));
         match st(v, "type") {
+            "attachment" if v.get("attachment").is_some_and(|a| st(a, "hookName").starts_with("SessionStart")) => self.done.began = Some(at),
             // A notice is noted here first: Claude may hear of it only when its turn is over.
             "queue-operation" if st(v, "content").starts_with("<task-notification>") => self.over(inside(st(v, "content"), "tool-use-id"), at),
             "user" => match content {
@@ -532,6 +536,19 @@ pub struct View {
     /// Who decides has a row.
     pub jev: bool,
     pub rows: Vec<Row>,
+}
+
+/// From when on the logs are read (UTC, ms).
+fn read_from(now: i64, off: i64) -> i64 {
+    day_start(now, off).min(now - WINDOW_MS)
+}
+
+/// Whether a session that began at `began` was told other choices than the ones in force. `since`: each time they became
+/// others from when the first ones were seen, the last ones being in force. Said only when it is sure: not of one that
+/// began before the first ones, or was not seen to begin.
+pub fn behind(since: &[(i64, String)], p: &Part) -> bool {
+    let Some(now) = since.last() else { return false };
+    p.began.and_then(|t| since.iter().rev().find(|s| s.0 <= t)).is_some_and(|s| s.1 != now.1)
 }
 
 /// When the day of `now` began (UTC, ms); `off`: seconds the local clock is ahead of UTC.
@@ -824,10 +841,10 @@ impl Log {
 
 /// Most of a log is requests and pictures of no use here: told by the line's beginning, or by having no such type.
 fn wanted(line: &[u8]) -> bool {
-    if let Some(rest) = line.strip_prefix(b"{\"type\":\"") {
+    if let Some(rest) = line.strip_prefix(b"{\"type\":\"").filter(|r| !r.starts_with(b"attachment\"")) {
         return [&b"queue-operation\""[..], b"system\"", b"user\"", b"assistant\""].iter().any(|t| rest.starts_with(t));
     }
-    static TYPE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| regex::bytes::Regex::new(r#""type":"(?:user|assistant|system|queue-operation)""#).unwrap());
+    static TYPE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| regex::bytes::Regex::new(r#""type":"(?:user|assistant|system|queue-operation)"|"hookName":"SessionStart"#).unwrap());
     TYPE.is_match(line)
 }
 
@@ -882,7 +899,7 @@ impl Tracks {
                 }
                 let now = now_utc();
                 // All a lane may stand for, whichever is drawn.
-                let since = day_start(now, crate::resets_model::local_offset()).min(now - WINDOW_MS);
+                let since = read_from(now, crate::resets_model::local_offset());
                 let mut changed = false;
                 if scanned.is_none_or(|t| t.elapsed() >= SCAN) {
                     scanned = Some(Instant::now());
@@ -919,6 +936,7 @@ impl Tracks {
                         let (p, more) = (parts.entry(id.clone()).or_default(), l.reader.part(now));
                         p.runs.extend(more.runs);
                         p.marks.extend(more.marks);
+                        p.began = p.began.max(more.began);
                     }
                     if !send(parts) {
                         return;
@@ -1146,12 +1164,12 @@ mod tests {
         assert_eq!(rows(&other, &tools, &Link::Own, 0, &none), (true, "Gemini 4 Neon 기획 low | Opus 코딩 high | GPT-6.3 Astra 검수 max | OpenCode".into()));
         // Its last work stays until the settings say something else later; what works now is what is shown.
         let run = |who, from, to: Option<i64>, role, name: &str, effort| Run { who, from: ms(from, 0), to: to.map(|t| ms(t, 0)), effort, role, name: Some(name.into()) };
-        let did = Part { runs: vec![run(Who::Gpt, 1, Some(5), "검수", "GPT-6.3 Astra", Effort::High), run(Who::Open, 2, Some(3), "도움", "Glm 5", Effort::None)], marks: vec![] };
+        let did = Part { runs: vec![run(Who::Gpt, 1, Some(5), "검수", "GPT-6.3 Astra", Effort::High), run(Who::Open, 2, Some(3), "도움", "Glm 5", Effort::None)], ..Part::default() };
         let max = Orchestration { review_effort: "max".into(), ..o.clone() };
         assert_eq!(rows(&max, &tools, &Link::Yes, ms(4, 0), &did).1, "Gemini 4 Neon 기획 자동 | Claude 코딩 자동 | GPT-6.3 Astra 검수 high | Glm 5 도움");
         assert_eq!(rows(&max, &tools, &Link::Yes, ms(9, 0), &did).1, "Gemini 4 Neon 기획 자동 | Claude 코딩 자동 | GPT-6.3 Astra 검수 max | Glm 5 도움");
         assert_eq!(rows(&o, &tools, &Link::Yes, ms(9, 0), &did).1.split(" | ").nth(2), Some("GPT-6.3 Astra 검수 high"), "the same as before");
-        let now = Part { runs: vec![run(Who::Gpt, 58, None, "검수", "GPT-6.3 Astra", Effort::High)], marks: vec![] };
+        let now = Part { runs: vec![run(Who::Gpt, 58, None, "검수", "GPT-6.3 Astra", Effort::High)], ..Part::default() };
         assert_eq!(rows(&max, &tools, &Link::Yes, ms(59, 0), &now).1.split(" | ").nth(2), Some("GPT-6.3 Astra 검수 high 2분"));
     }
 
@@ -1164,6 +1182,17 @@ mod tests {
         assert_eq!((a.len(), a[0].who, a[0].role, a[0].name.as_deref(), a[0].effort), (1, Who::Open, "검수", Some("Kimi K3"), Effort::High));
         let a = asked("codex exec --skip-git-repo-check --sandbox read-only -c approval_policy=\"never\" -m gpt-6.3-astra -c model_reasoning_effort=max -o \"a.txt\" - < \"q.txt\"", "사용자 눈으로 점검", 0);
         assert_eq!((a.len(), a[0].who, a[0].role, a[0].effort), (1, Who::Gpt, "점검", Effort::Max));
+        // When it began, by its hooks; the last time counts.
+        let hook = |min, name: &str| json!({"attachment": {"type": "hook_success", "hookName": name, "stdout": "x"}, "type": "attachment", "timestamp": t(min, 0)});
+        assert!(wanted(hook(1, "SessionStart:startup").to_string().as_bytes()) && !wanted(hook(1, "Stop").to_string().as_bytes()));
+        assert!(wanted(br#"{"type":"attachment","attachment":{"hookName":"SessionStart:clear"}}"#) && !wanted(br#"{"type":"attachment","attachment":{}}"#));
+        assert_eq!(read(&[hook(1, "SessionStart:startup"), hook(4, "SessionStart:clear"), hook(6, "Stop")]).part(ms(9, 0)).began, Some(ms(4, 0)));
+        // Told before the last change, after it, before a change taken back; and one begun before its log is read.
+        let since: Vec<(i64, String)> = [(5, "a"), (50, "b"), (80, "a"), (90, "c")].map(|(t, m)| (t, m.to_string())).into();
+        let began = |t| Part { began: Some(t), ..Part::default() };
+        assert_eq!([1, 10, 60, 95].map(|t| behind(&since, &began(t))), [false, true, true, false]);
+        assert_eq!([10, 60, 85].map(|t| behind(&since[..3], &began(t))), [false, true, false]);
+        assert_eq!((behind(&since, &Part::default()), behind(&since[..1], &began(40)), behind(&[], &began(40))), (false, false, false));
         // Two in one command: each has its own.
         let a = asked("codex exec -m gpt-6.3-astra -c model_reasoning_effort=high - < q.txt & agy --model gemini-4-neon --effort low -p \"$(cat q.txt)\"", "검수를 맡김", 0);
         let mut both: Vec<_> = a.iter().map(|r| (r.name.as_deref().unwrap(), r.effort)).collect();
@@ -1236,7 +1265,7 @@ mod tests {
     fn today_and_the_last_15_minutes_wider() {
         // 14:00 to 17:00 here; the last 15 minutes since 16:45. A review over it from 16:40 to 16:50, another at 16:45.
         let run = |from: i64, to: Option<i64>| Run { who: Who::Gpt, from, to, effort: Effort::High, role: "검수", name: None };
-        let part = Part { runs: vec![run(ms(0, 0), Some(ms(3, 0))), run(ms(160, 0), Some(ms(170, 0))), run(ms(160, 0), Some(ms(165, 0))), run(ms(176, 0), None)], marks: vec![] };
+        let part = Part { runs: vec![run(ms(0, 0), Some(ms(3, 0))), run(ms(160, 0), Some(ms(170, 0))), run(ms(160, 0), Some(ms(165, 0))), run(ms(176, 0), None)], ..Part::default() };
         let v = seen([&part].into_iter(), ms(179, 30), 32400, Span::Split);
         let bars: Vec<(f32, f32)> = v.rows.iter().find(|r| r.who == Who::Gpt).unwrap().bars.iter().map(|b| (b.from, b.to)).collect();
         assert_eq!(v.start, "14:00");
@@ -1244,11 +1273,11 @@ mod tests {
         assert_eq!((bars[0].0, bars[1].1, bars[2].0, bars[3].1), (0., LEFT, RIGHT, LEFT));
         assert!((bars[2].1 - (RIGHT + (1. - RIGHT) / 3.)).abs() < 1e-4 && bars[4].1 == 1., "{bars:?}");
         // Just begun: the earlier part is not blown up to fill its room.
-        let new = Part { runs: vec![run(ms(178, 0), None)], marks: vec![] };
+        let new = Part { runs: vec![run(ms(178, 0), None)], ..Part::default() };
         let v = seen([&new].into_iter(), ms(179, 30), 32400, Span::Split);
         assert_eq!(v.start, "16:10");
         // One after the other within this very minute: side by side.
-        let two = Part { runs: vec![run(ms(179, 0), Some(ms(179, 10))), run(ms(179, 20), Some(ms(179, 28)))], marks: vec![] };
+        let two = Part { runs: vec![run(ms(179, 0), Some(ms(179, 10))), run(ms(179, 20), Some(ms(179, 28)))], ..Part::default() };
         let v = seen([&two].into_iter(), ms(179, 30), 32400, Span::Split);
         let b = &v.rows.iter().find(|r| r.who == Who::Gpt).unwrap().bars;
         assert!(b[0].to < b[1].from && b[1].to < 1., "{b:?}");
@@ -1258,12 +1287,12 @@ mod tests {
         assert_eq!(day_start(at(15), 32400), at(15), "5 in the morning: a new one");
         assert_eq!(day_start(at(15) - 1, 32400), at(-9));
         // What went on over its beginning is drawn from there: the lane is empty before it.
-        let over = Part { runs: vec![run(at(15) - 10 * MIN_MS, Some(at(15) + 5 * MIN_MS)), run(at(15) - 5 * MIN_MS, Some(at(15)))], marks: vec![] };
+        let over = Part { runs: vec![run(at(15) - 10 * MIN_MS, Some(at(15) + 5 * MIN_MS)), run(at(15) - 5 * MIN_MS, Some(at(15)))], ..Part::default() };
         let v = seen([&over].into_iter(), at(15) + 9 * MIN_MS, 32400, Span::Day);
         let b = &v.rows.iter().find(|r| r.who == Who::Gpt).unwrap().bars;
         assert!(b.len() == 1 && (b[0].from - 80. / 90.).abs() < 0.001, "{b:?}");
         // Ten minutes into it, last night's is gone.
-        let night = Part { runs: vec![run(at(15) - 20 * MIN_MS, Some(at(15) - 10 * MIN_MS)), run(at(15) + MIN_MS, Some(at(15) + 2 * MIN_MS))], marks: vec![] };
+        let night = Part { runs: vec![run(at(15) - 20 * MIN_MS, Some(at(15) - 10 * MIN_MS)), run(at(15) + MIN_MS, Some(at(15) + 2 * MIN_MS))], ..Part::default() };
         for span in [Span::Split, Span::Day] {
             let v = seen([&night].into_iter(), at(15) + 10 * MIN_MS, 32400, span);
             assert_eq!(v.rows.iter().find(|r| r.who == Who::Gpt).unwrap().bars.len(), 1);
@@ -1274,7 +1303,7 @@ mod tests {
     fn at_once_they_stand_above_one_another() {
         let run = |who: Who, from: i64, to: i64| Run { who, from: ms(from, 0), to: Some(ms(to, 0)), effort: Effort::High, role: "", name: None };
         let runs = vec![run(Who::Claude, 0, 60), run(Who::Gemini, 10, 30), run(Who::Gpt, 12, 20), run(Who::Open, 14, 18), run(Who::Gpt, 15, 40), run(Who::Gemini, 35, 38)];
-        let v = seen([&Part { runs, marks: vec![] }].into_iter(), ms(60, 0), 32400, Span::Recent);
+        let v = seen([&Part { runs, ..Part::default() }].into_iter(), ms(60, 0), 32400, Span::Recent);
         let levels = |w: Who| v.rows.iter().find(|r| r.who == w).unwrap().bars.iter().map(|b| b.level).collect::<Vec<_>>();
         assert_eq!((levels(Who::Gemini), levels(Who::Gpt), levels(Who::Open), levels(Who::Claude)), (vec![0, 0], vec![1, 2], vec![2], vec![0]), "three at the most");
     }

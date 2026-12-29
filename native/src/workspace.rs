@@ -498,7 +498,7 @@ impl Workspace {
             ws_tab: HashMap::new(),
             sidebar_wide: saved.sidebar_expanded,
             tracks: tracks::Panel::new(loaded.config.orchestration.show_tracks),
-            orch: Default::default(),
+            orch: orchestration::Orch::new(&loaded.config.orchestration),
             save_pending: false,
             ws_file_unreadable,
             settings_seen: None,

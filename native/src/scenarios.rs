@@ -925,12 +925,12 @@ fn tracks_setting(v: serde_json::Value) {
     smoke::check(nook::config::patch_section(&nook::config::path(), "orchestration", v.as_object().unwrap()).is_ok(), format!("not saved: {v}"));
 }
 
-/// The orchestration settings: Claude Code is handed them only once a click says so (one line in its settings.json, in
-/// a made-up home), what it is handed and the sidebar's rows follow each choice, and a hook of the user's own is
-/// neither doubled nor touched.
+/// The orchestration settings: Claude Code is handed them only once a click says so (two lines in its settings.json, in
+/// a made-up home), what it is handed, a session already open too, and the sidebar's rows follow each choice, and a hook
+/// of the user's own is neither doubled nor touched. How long each takes is kept with the results.
 #[cfg(not(feature = "company"))]
 async fn orchestration_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) {
-    use nook::orchestration::{ARG, Link};
+    use nook::orchestration::{ARG, ARG_CHANGED, Link};
     use serde_json::json;
     if nook::paths::env("FAKE_CLAUDE_SESSIONS").is_none() {
         return smoke::check(false, "the orchestration smoke needs its fake home (regress.ps1)");
@@ -945,17 +945,25 @@ async fn orchestration_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<En
     let link = |cx: &Cx| read(cx, ws, |w| w.orch_state()).flatten();
     let rows = |cx: &Cx| read(cx, ws, |w| w.tracks_state().1).flatten().map_or(vec![], |v| v.rows.iter().map(|r| format!("{} {}", r.name, r.say).trim().to_string()).chain(v.jev.then(|| "Jev".to_string())).collect::<Vec<_>>());
     // What Claude Code would be told, asked as it asks.
-    let told = || {
-        let out = std::process::Command::new(std::env::current_exe().unwrap()).arg(ARG).env("MINE_SETTINGS", nook::config::path()).env_remove("CLAUDE_CONFIG_DIR").output().unwrap();
+    let asked = |arg: &str| {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.arg(arg).env("MINE_SETTINGS", nook::config::path()).env_remove("CLAUDE_CONFIG_DIR").stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut c = c.spawn().unwrap();
+        let _ = c.stdin.take().unwrap().write_all(br#"{"session_id":"smoke-1","prompt":"x"}"#);
+        let out = c.wait_with_output().unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         v["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").to_string()
     };
+    let told = || asked(ARG);
     smoke::check(until(cx, 5000, || link(cx) == Some(Link::No) && rows(cx) == ["Claude"]).await, format!("before it is connected: {:?} {:?}", link(cx), rows(cx)));
     smoke::check(text() == before, "Claude Code's settings were touched before the click");
     act(cx, ws, |w, _, cx| w.orch_connect(true, false, cx));
     smoke::check(until(cx, 5000, || link(cx) == Some(Link::Yes) && rows(cx) == ["Gemini 4 Neon 기획 자동", "Claude 코딩 자동", "GPT-6.3 Astra 검수 high", "Jev"]).await, format!("connected: {:?} {:?}", link(cx), rows(cx)));
-    smoke::check(text().contains(ARG) && text().contains("\"model\": \"opus\""), format!("the line: {}", text()));
+    smoke::check(text().contains(ARG) && text().contains(ARG_CHANGED) && text().contains("\"model\": \"opus\""), format!("the lines: {}", text()));
     smoke::check(told().contains("gemini-4-neon"), format!("told: {:?}", told()));
+    smoke::check(asked(ARG_CHANGED).is_empty(), "a session that has them was told again");
     if nook::paths::env("NOOK_SMOKE_SHOTS").is_some() {
         // To look at: the whole page, a windowful at a time, with a stage that has everything open.
         act(cx, ws, |w, win, cx| {
@@ -969,12 +977,44 @@ async fn orchestration_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<En
                 win.dispatch_event(gpui::PlatformInput::Scroll(ev), cx);
             });
         }
+        // The page's end on a PC without the key, then without headroom.
+        for (name, there) in [("key", "codex,headroom"), ("headroom", "codex")] {
+            act(cx, ws, |w, _, cx| w.orch_show_tools(there, cx));
+            snap(cx, ws, &format!("orchestration-no-{name}")).await;
+        }
+        act(cx, ws, |w, _, cx| w.orch_show_tools("codex,agy,opencode,headroom,jev", cx));
     }
     // Chosen otherwise: the rows and what is told follow.
     tracks_setting(json!({ "plan_tool": "opencode", "plan_model": "x/kimi-k3", "plan_depth": "low", "review_mode": "never", "use_jev": false }));
     smoke::check(until(cx, 5000, || rows(cx) == ["Claude 코딩 자동", "Kimi K3 기획 low"]).await, format!("chosen otherwise: {:?}", rows(cx)));
     let now = told();
     smoke::check(now.contains("x/kimi-k3#low") && !now.contains("codex exec") && !now.contains("--use-jev"), format!("told: {now}"));
+    // The session open meanwhile: with its next prompt, once.
+    tracks_setting(json!({ "plan_depth": "medium" }));
+    let (first, second) = (asked(ARG_CHANGED), asked(ARG_CHANGED));
+    smoke::check(first.contains("x/kimi-k3#medium") && second.is_empty(), format!("told of a change: {first:?}, then {second:?}"));
+    // A click on a choice, until the sidebar says so; and opening the window on this page.
+    let mut took = Vec::new();
+    for (i, d) in ["high", "low", "xhigh", "medium", "high"].into_iter().enumerate() {
+        let t = Instant::now();
+        act(cx, ws, |w, win, cx| w.orch_save(&[("plan_depth", d.into())], win, cx));
+        let want = format!("Kimi K3 기획 {d}");
+        smoke::check(until(cx, 3000, || rows(cx).contains(&want)).await, format!("{i}: {:?}", rows(cx)));
+        took.push(t.elapsed().as_millis() as u64);
+    }
+    smoke::set("choice_ms", json!(took));
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        act(cx, ws, |w, win, cx| w.close_settings(win, cx));
+        wait(cx, 100).await;
+        let t = Instant::now();
+        act(cx, ws, |w, win, cx| w.open_settings(Some("orchestration"), win, cx));
+        let _ = cx.update(|win, app| {
+            let _ = win.draw(app);
+        });
+        took.push(t.elapsed().as_millis() as u64);
+    }
+    smoke::set("open_ms", json!(took));
     // Taken out again: the file is what it was.
     act(cx, ws, |w, _, cx| w.orch_connect(false, false, cx));
     smoke::check(until(cx, 5000, || link(cx) == Some(Link::No) && rows(cx) == ["Claude"]).await && text() == before, format!("taken out: {:?} {}", link(cx), text()));
@@ -984,8 +1024,11 @@ async fn orchestration_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<En
         w.close_settings(win, cx);
         w.open_settings(Some("orchestration"), win, cx)
     });
-    smoke::check(until(cx, 5000, || link(cx) == Some(Link::Own) && rows(cx).len() == 5).await && told().is_empty(), format!("the user's own hook: {:?} {:?} {:?}", link(cx), rows(cx), told()));
+    smoke::check(until(cx, 5000, || link(cx) == Some(Link::Own) && rows(cx).len() == 5).await && told().is_empty() && asked(ARG_CHANGED).is_empty(), format!("the user's own hook: {:?} {:?} {:?}", link(cx), rows(cx), told()));
     snap(cx, ws, "orchestration-own").await;
+    // What it reads, by the earlier names, is what is saved.
+    act(cx, ws, |w, win, cx| w.orch_save(&[("review", "neon".into())], win, cx));
+    smoke::check(until(cx, 5000, || !rows(cx).iter().any(|r| r.starts_with("GPT-")) && rows(cx).iter().any(|r| r.starts_with("Gemini") && r.contains("검수"))).await && nook::config::load(&nook::config::path(), None).config.orchestration.review == "neon", format!("agy reviews: {:?}", rows(cx)));
 }
 
 /// The orchestration tracks: two Claude Code sessions side by side in one tab, each pane's own shown as the focus
@@ -1057,6 +1100,33 @@ async fn tracks_smoke(cx: &mut Cx, ws: &WeakEntity<Workspace>, shell: PaneId, e:
     act(cx, ws, |w, win, cx| w.focus_pane(b, win, cx));
     wait(cx, 200).await;
     smoke::check(of(cx, &of_b), format!("the other pane: {:?}", state(cx).0));
+    // A hook of the user's own speaks as a session begins: one that began before a choice is told from one after it.
+    let claude = nook::accounts::Vendor::Claude.default_dir().join("settings.json");
+    std::fs::write(&claude, r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"x mine-orchestration.ps1"}]}]}}"#).unwrap();
+    let begin = |id: &str| add(id, 0, json!({"type": "attachment", "attachment": {"type": "hook_success", "hookName": "SessionStart:clear"}}));
+    let behind = |cx: &Cx| read(cx, ws, |w| w.tracks_behind()).unwrap_or(false);
+    act(cx, ws, |w, win, cx| w.open_settings(Some("orchestration"), win, cx));
+    smoke::check(until(cx, 5000, || read(cx, ws, |w| w.orch_state()).flatten() == Some(nook::orchestration::Link::Own)).await && !behind(cx), "before a choice: said to be behind");
+    tracks_setting(json!({ "show_tracks": true, "tracks_style": "today", "progress_chat": false }));
+    wait(cx, 1500).await;
+    smoke::check(!behind(cx), "what no rule is made of: said to be behind");
+    // Not seen to begin, it is not said; seen, it is.
+    tracks_setting(json!({ "plan_depth": "medium" }));
+    wait(cx, 1500).await;
+    smoke::check(!behind(cx), "not seen to begin: said to be behind");
+    begin(&of_b);
+    wait(cx, 1100).await;
+    tracks_setting(json!({ "plan_depth": "low" }));
+    smoke::check(until(cx, 12000, || behind(cx)).await, "a choice after it began: not said");
+    act(cx, ws, |w, win, cx| w.close_settings(win, cx));
+    snap(cx, ws, "tracks-behind").await;
+    wait(cx, 1100).await;
+    begin(&of_b);
+    smoke::check(until(cx, 12000, || !behind(cx)).await, "begun anew: still said to be behind");
+    std::fs::remove_file(&claude).unwrap();
+    act(cx, ws, |w, win, cx| w.open_settings(Some("orchestration"), win, cx));
+    smoke::check(until(cx, 5000, || read(cx, ws, |w| w.orch_state()).flatten() == Some(nook::orchestration::Link::No)).await, "the hook is gone, but not to be seen");
+    act(cx, ws, |w, win, cx| w.close_settings(win, cx));
     // A shell's tab, and home: every session's.
     act(cx, ws, |w, win, cx| w.go_to_pane(shell, win, cx));
     wait(cx, 200).await;
@@ -3419,8 +3489,12 @@ async fn settings_win(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) 
         wait(cx, 100).await;
         return smoke::check(!st(cx).0, "Esc did not close the window");
     }
-    // The reviewer's model: typed and saved with Enter; then typing undone with Esc, the window still open.
-    act(cx, ws, |w, _, cx| w.settings_test(Some("orchestration"), None, cx));
+    // The reviewer's model where no list came: typed and saved with Enter; then typing undone with Esc, the window
+    // still open.
+    act(cx, ws, |w, _, cx| {
+        w.settings_test(Some("orchestration"), None, cx);
+        w.orch_show_models("review_model", "codex", &[], cx)
+    });
     wait(cx, 100).await;
     let Some(field) = read(cx, ws, |w| w.settings_model_field()).flatten() else { return smoke::check(false, "no model field") };
     on(cx, &field, |i, w, cx| i.focus_all(w, cx));
@@ -3428,6 +3502,8 @@ async fn settings_win(cx: &mut Cx, ws: &WeakEntity<Workspace>, e: &Arc<Engine>) 
     key(cx, "enter", false);
     wait(cx, 300).await;
     smoke::check(file().contains("review_model = \"gpt-test-model\""), format!("review_model not saved: {}", file()));
+    act(cx, ws, |w, _, cx| w.orch_show_models("review_model", "codex", &[], cx));
+    wait(cx, 100).await;
     on(cx, &field, |i, w, cx| i.focus_all(w, cx));
     commit(cx, &field, "typo");
     key(cx, "escape", false);

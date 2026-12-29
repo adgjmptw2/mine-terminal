@@ -1,10 +1,12 @@
 //! The [orchestration] settings made into what they say: rules Claude Code is handed when it starts in one of mine's
-//! tabs (who plans, codes and reviews, with which model and how deep), and the one line in Claude Code's own
-//! settings.json that fetches them.
+//! tabs (who plans, codes and reviews, with which model and how deep), and the two lines in Claude Code's own
+//! settings.json that fetch them.
 //!
 //! Claude Code asks for them itself: a SessionStart hook runs this program with [`ARG`], which prints them and ends
-//! (nothing outside mine's tabs, where `MINE_SETTINGS` is not set). The line is put in and taken out only by a click
-//! in the settings window; the rest of that file stays as it was written, letter for letter.
+//! (nothing outside mine's tabs, where `MINE_SETTINGS` is not set). A UserPromptSubmit hook runs it with
+//! [`ARG_CHANGED`]: a session already open gets them again with its next prompt once a choice is another, and nothing
+//! otherwise. The lines are put in and taken out only by a click in the settings window; the rest of that file stays as
+//! it was written, letter for letter.
 //!
 //! A tool that is not on this PC is never named to Claude: Claude does its part itself.
 
@@ -15,6 +17,10 @@ use serde_json::value::RawValue;
 use std::path::{Path, PathBuf};
 
 pub const ARG: &str = "--orchestration-rules";
+pub const ARG_CHANGED: &str = "--orchestration-changed";
+/// The events they are asked with.
+const START: &str = "SessionStart";
+const PROMPT: &str = "UserPromptSubmit";
 /// A hook of the user's own that does the same (the rules must not come twice).
 const OWN_HOOK: &str = "mine-orchestration";
 
@@ -155,6 +161,7 @@ pub fn of_own_hook(o: &Orchestration) -> Orchestration {
     Orchestration {
         plan_tool: d.plan_tool.clone(),
         plan_model: d.plan_model.clone(),
+        plan_depth: if o.plan_depth == "max" { "xhigh".into() } else { o.plan_depth.clone() },
         coder: if o.coder == "opus" { o.coder.clone() } else { "auto".into() },
         review_mode: if o.review == "auto" { "auto".into() } else { "always".into() },
         review_tool: tool.into(),
@@ -338,18 +345,107 @@ pub fn rules(o: &Orchestration, t: &Tools) -> String {
     out
 }
 
+/// Which of the settings the rules are made of, as a short word: another one when a choice is.
+pub fn mark(o: &Orchestration) -> String {
+    let mut v = serde_json::to_value(o).unwrap_or_default();
+    if let Some(m) = v.as_object_mut() {
+        // What is mine's own to show, and the earlier names (the new ones say it).
+        for k in ["progress_chat", "chat_model", "show_tracks", "tracks_style", "review", "astra_model", "astra_effort"] {
+            m.remove(k);
+        }
+    }
+    // FNV-1a: the same in every build, unlike the standard library's.
+    let h = v.to_string().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    format!("{h:016x}")
+}
+
 /// What the hook prints: the rules for the tab it runs in, or nothing (outside mine's tabs, settings that cannot be
-/// read, or a hook of the user's own that gives them already).
-pub fn hook_output() -> Option<String> {
+/// read, or a hook of the user's own that gives them already). `event`: [`ARG`] as a session starts, [`ARG_CHANGED`]
+/// with each prompt, where they are given only if they are not the ones this session has. `input`: what Claude Code
+/// says of the session, on stdin.
+pub fn hook_output(event: &str, input: impl FnOnce() -> String) -> Option<Said> {
     let file = std::env::var_os("MINE_SETTINGS").map(PathBuf::from)?;
-    let text = std::fs::read_to_string(&file).ok()?;
     let dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| crate::accounts::Vendor::Claude.default_dir());
-    if link(&dir, Path::new("")) == Link::Own {
+    say(event == ARG_CHANGED, &file, &dir, &input(), Tools::find)
+}
+
+/// The rules on their way to a session.
+pub struct Said {
+    pub text: String,
+    /// What says that it has them: written already, under a name that does not count yet, and the one that does.
+    kept: Option<(PathBuf, PathBuf)>,
+}
+
+impl Said {
+    /// They were handed over: not again until a choice is another.
+    pub fn handed(self) {
+        if let Some((new, told)) = self.kept {
+            let _ = std::fs::rename(new, told);
+        }
+    }
+}
+
+fn say(changed: bool, file: &Path, dir: &Path, input: &str, tools: impl FnOnce() -> Tools) -> Option<Said> {
+    let l = crate::config::parse(&std::fs::read_to_string(file).ok()?, None);
+    let (o, now) = (&l.config.orchestration, mark(&l.config.orchestration));
+    let told = told_file(file, input);
+    if changed {
+        // Most prompts end here. (A file being edited into something that does not parse says nothing new.)
+        let told = told.as_deref()?;
+        if !l.fresh {
+            return None;
+        }
+        if std::fs::read_to_string(told).is_ok_and(|t| t == now) {
+            // Still in use: [`tidy`] goes by its date.
+            if older(told, 1) {
+                let _ = std::fs::write(told, &now);
+            }
+            return None;
+        }
+    }
+    if link(dir, Path::new("")) == Link::Own {
         return None;
     }
-    let o = crate::config::parse(&text, None).config.orchestration;
-    let out = serde_json::json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": rules(&o, &Tools::find()) } });
-    Some(out.to_string())
+    let kept = told.and_then(|t| {
+        let folder = t.parent().unwrap_or(file);
+        if !changed {
+            tidy(folder);
+        }
+        // (Two at once for one session: each its own.)
+        let new = t.with_extension(format!("{}.new", std::process::id()));
+        std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&new, &now)).ok().map(|_| (new, t))
+    });
+    // Not kept, it would be said again with every prompt.
+    if changed && kept.is_none() {
+        return None;
+    }
+    let (name, first) = if changed { (PROMPT, "[mine 설정이 바뀜] 앞에서 받은 [mine 오케스트레이션]이 있으면 그것 대신 지금부터 아래를 따른다.\n") } else { (START, "") };
+    let text = serde_json::json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": format!("{first}{}", rules(o, &tools())) } }).to_string();
+    Some(Said { text, kept })
+}
+
+/// Where it is kept which rules the session of `input` has: a small file beside settings.toml.
+fn told_file(settings: &Path, input: &str) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct Input {
+        session_id: String,
+    }
+    let id = serde_json::from_str::<Input>(input).ok()?.session_id;
+    let plain = !id.is_empty() && id.len() <= 80 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    plain.then(|| settings.with_file_name("orchestration").join(id))
+}
+
+fn older(file: &Path, days: u64) -> bool {
+    std::fs::metadata(file).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > days * 24 * 3600))
+}
+
+/// Sessions not heard of for a month are forgotten (only files with a mark in them, whatever else is put there).
+fn tidy(folder: &Path) {
+    for f in std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path()) {
+        if older(&f, 30) && std::fs::read(&f).is_ok_and(|t| t.len() == 16 && t.iter().all(u8::is_ascii_hexdigit)) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
 
 // ---- the line in Claude Code's settings.json ---------------------------------------------------------------------
@@ -360,7 +456,7 @@ pub enum Link {
     /// It does not.
     No,
     Yes,
-    /// From a mine that is not (or no longer) at this place.
+    /// From a mine that is not (or no longer) at this place, or as an earlier mine did it.
     Moved,
     /// A hook of the user's own does it.
     Own,
@@ -391,12 +487,13 @@ impl<'de: 'a, 'a> Deserialize<'de> for Members<'a> {
     }
 }
 
-/// settings.json taken apart down to SessionStart's entries; each part is the file's own text.
+/// settings.json taken apart down to the two events' entries; each part is the file's own text.
 #[derive(Default)]
 struct Parts<'a> {
     top: Vec<(String, &'a RawValue)>,
     hooks: Vec<(String, &'a RawValue)>,
     start: Vec<&'a RawValue>,
+    prompt: Vec<&'a RawValue>,
 }
 
 fn parts(text: &str) -> Option<Parts<'_>> {
@@ -409,36 +506,45 @@ fn parts(text: &str) -> Option<Parts<'_>> {
         Some((_, v)) => serde_json::from_str::<Members>(v.get()).ok()?.0,
         None => Vec::new(),
     };
-    let start = match hooks.iter().find(|m| m.0 == "SessionStart") {
-        Some((_, v)) => serde_json::from_str::<Vec<&RawValue>>(v.get()).ok()?,
-        None => Vec::new(),
+    let entries = |event: &str| match hooks.iter().find(|m| m.0 == event) {
+        Some((_, v)) => serde_json::from_str::<Vec<&RawValue>>(v.get()).ok(),
+        None => Some(Vec::new()),
     };
+    let (start, prompt) = (entries(START)?, entries(PROMPT)?);
     // Written twice, only one of them counts, and which one is not for us to say.
-    (one(&top, "hooks") && one(&hooks, "SessionStart")).then_some(Parts { top, hooks, start })
+    (one(&top, "hooks") && one(&hooks, START) && one(&hooks, PROMPT)).then_some(Parts { top, hooks, start, prompt })
 }
 
-/// The commands of a SessionStart entry: the program, and all of it with its arguments.
-fn commands(entry: &RawValue) -> Vec<(String, String)> {
+/// The commands of an event's entry, each as its words: the program (or the whole line, written as one) and its
+/// arguments.
+fn commands(entry: &RawValue) -> Vec<Vec<String>> {
     let v: serde_json::Value = serde_json::from_str(entry.get()).unwrap_or_default();
-    let list = v.get("hooks").and_then(|h| h.as_array()).cloned().unwrap_or_default();
-    list.iter()
-        .map(|h| {
-            let program = h.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string();
-            let args = h.get("args").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|a| a.as_str());
-            let all = std::iter::once(program.as_str()).chain(args).collect::<Vec<_>>().join(" ");
-            (program, all)
-        })
-        .collect()
+    v.get("hooks").and_then(|h| h.as_array()).into_iter().flatten().map(words).collect()
 }
 
-fn is_ours(entry: &RawValue) -> bool {
+fn words(hook: &serde_json::Value) -> Vec<String> {
+    let args = hook.get("args").and_then(|a| a.as_array()).into_iter().flatten();
+    hook.get("command").into_iter().chain(args).filter_map(|w| w.as_str()).map(str::to_string).collect()
+}
+
+/// `arg`: the one the event is asked with.
+fn is_ours(entry: &RawValue, arg: &str) -> bool {
     let c = commands(entry);
     // (Alone in its entry, as it is put in: one that someone wrote others beside is theirs to change.)
-    c.len() == 1 && c[0].1.ends_with(ARG)
+    c.len() == 1
+        && match c[0].as_slice() {
+            [line] => line.strip_suffix(arg).is_some_and(|program| program.ends_with(' ')),
+            [.., last] => last == arg,
+            [] => false,
+        }
+}
+
+fn has_ours(p: &Parts) -> bool {
+    p.start.iter().any(|e| is_ours(e, ARG)) || p.prompt.iter().any(|e| is_ours(e, ARG_CHANGED))
 }
 
 fn is_own(entry: &RawValue) -> bool {
-    commands(entry).iter().any(|c| names_own(&c.1))
+    commands(entry).iter().any(|c| names_own(&c.join(" ")))
 }
 
 /// (Windows does not tell letters' cases apart in a file's name.)
@@ -454,8 +560,17 @@ fn settings_file(dir: &Path) -> PathBuf {
 
 /// The file's text ("" when there is none).
 fn read(file: &Path) -> Result<String, String> {
+    read_whole(file).map(|t| plain(&t).to_string())
+}
+
+/// Without the mark some editors begin a file with.
+fn plain(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
+fn read_whole(file: &Path) -> Result<String, String> {
     match std::fs::read_to_string(file) {
-        Ok(t) => Ok(t.trim_start_matches('\u{feff}').to_string()),
+        Ok(t) => Ok(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(format!("Claude Code 설정(settings.json)을 읽지 못했습니다: {e}")),
     }
@@ -469,50 +584,145 @@ fn spelled(exe: &Path) -> String {
 pub fn link(dir: &Path, exe: &Path) -> Link {
     let Ok(text) = read(&settings_file(dir)) else { return Link::Broken };
     let Some(p) = parts(&text) else { return Link::Broken };
-    if p.start.iter().any(|e| is_own(e)) {
+    if p.start.iter().chain(&p.prompt).any(|e| is_own(e)) {
         return Link::Own;
     }
-    let exe = spelled(exe);
-    let ours: Vec<String> = p.start.iter().filter(|e| is_ours(e)).flat_map(|e| commands(e)).map(|c| c.0).collect();
-    match ours.as_slice() {
-        [] => Link::No,
-        [one] if one.eq_ignore_ascii_case(&exe) => Link::Yes,
+    let ours = |entries: &[&RawValue], arg: &str| -> Vec<String> { entries.iter().filter(|e| is_ours(e, arg)).flat_map(|e| commands(e)).map(|c| c.join(" ")).collect() };
+    let whole = |arg: &str| format!("{} {arg}", spelled(exe));
+    match (ours(&p.start, ARG).as_slice(), ours(&p.prompt, ARG_CHANGED).as_slice()) {
+        ([], []) => Link::No,
+        ([a], [b]) if a.eq_ignore_ascii_case(&whole(ARG)) && b.eq_ignore_ascii_case(&whole(ARG_CHANGED)) => Link::Yes,
         _ => Link::Moved,
     }
 }
 
-/// Puts the line in (`exe`) or takes it out (`None`), one of an earlier place replaced. `own`: the user's own hook
+/// The user's own hook speaks with every prompt, too: no session is left with what it was told as it began.
+pub fn own_with_prompts(dir: &Path) -> bool {
+    read(&settings_file(dir)).is_ok_and(|t| parts(&t).is_some_and(|p| p.prompt.iter().any(|e| is_own(e))))
+}
+
+/// Puts the two lines in (`exe`) or takes them out (`None`), those of an earlier place replaced. `own`: the user's own hook
 /// goes too (it is replaced: its script stays where it is). The file as it was is kept beside it.
 pub fn set_link(dir: &Path, exe: Option<&Path>, own: bool) -> Result<(), String> {
     if exe.is_some_and(|e| !e.is_absolute()) {
         return Err("mine의 위치를 알 수 없어 연결하지 않았습니다".into());
     }
     let file = settings_file(dir);
-    let text = read(&file)?;
+    let kept = file.with_file_name("settings.json.before-mine");
+    let whole = read_whole(&file)?;
+    let text = plain(&whole).to_string();
     let p = parts(&text).ok_or("Claude Code 설정(settings.json)의 모양이 예상과 달라 손대지 않았습니다")?;
-    if exe.is_some() && !own && p.start.iter().any(|e| is_own(e)) {
+    if exe.is_some() && !own && p.start.iter().chain(&p.prompt).any(|e| is_own(e)) {
         return Err("직접 만든 훅이 이미 있어 연결하지 않았습니다. 설정 창을 다시 열어 주세요".into());
     }
+    // The user's own hook that the lines take the place of is put aside, and goes back in as they are taken out.
+    let aside = file.with_file_name("settings.json.own-hook");
+    let own_now = p.start.iter().chain(&p.prompt).any(|e| is_own(e));
+    let back = if exe.is_none() && !own_now { std::fs::read_to_string(&aside).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() } else { OwnHook::default() };
+    let mut new = edited(&text, &p, exe, own, &back)?;
+    let before = std::fs::read_to_string(&kept).ok();
+    // The file from before the lines went in, still saying all that it says without them (a hook of the user's own they
+    // took the place of aside): it stays the one kept, and is what comes back when they are taken out.
+    let before = match before {
+        // (One that has the lines itself is from no such time.)
+        Some(b) if has_ours(&p) && parts(plain(&b)).is_some_and(|q| !has_ours(&q)) => {
+            let bare = edited(&text, &p, None, false, &OwnHook::default())?;
+            let without_own = parts(plain(&b)).and_then(|q| edited(plain(&b), &q, None, true, &OwnHook::default()).ok()).filter(|_| !own_now);
+            (alike(plain(&b), &bare) || without_own.is_some_and(|w| alike(&w, &bare))).then_some(b)
+        }
+        _ => None,
+    };
+    let stays = before.is_some();
+    if exe.is_none()
+        && let Some(before) = before
+    {
+        new = before;
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if !text.is_empty() && !stays {
+        std::fs::write(&kept, &whole).map_err(|e| format!("고치기 전 사본을 남기지 못해 손대지 않았습니다: {e}"))?;
+    }
+    if own && own_now {
+        let own = OwnHook { start: own_of(&p.start), prompt: own_of(&p.prompt) };
+        serde_json::to_vec_pretty(&own).map_err(|e| e.to_string()).and_then(|t| std::fs::write(&aside, t).map_err(|e| e.to_string())).map_err(|e| format!("직접 만든 훅을 따로 적어 두지 못해 손대지 않았습니다: {e}"))?;
+    }
+    crate::accounts::share::write_atomic(&file, new.as_bytes()).map_err(|e| format!("Claude Code 설정(settings.json)에 쓰지 못했습니다: {e}"))?;
+    if exe.is_none() {
+        let _ = std::fs::remove_file(aside);
+    }
+    Ok(())
+}
+
+/// The entries of a hook of the user's own, for each event.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct OwnHook {
+    start: Vec<serde_json::Value>,
+    prompt: Vec<serde_json::Value>,
+}
+
+/// Of these entries what is the user's own hook (the others in an entry stay where they are).
+fn own_of(entries: &[&RawValue]) -> Vec<serde_json::Value> {
+    let own = |e: &&&RawValue| {
+        let mut v: serde_json::Value = serde_json::from_str(e.get()).ok()?;
+        v.get_mut("hooks")?.as_array_mut()?.retain(|h| names_own(&words(h).join(" ")));
+        Some(v)
+    };
+    entries.iter().filter(|e| is_own(e)).filter_map(|e| own(&e)).collect()
+}
+
+/// Two settings.json that say the same (an event without entries, or no hooks at all, however it is written).
+fn alike(a: &str, b: &str) -> bool {
+    let bare = |t: &str| {
+        let mut v = serde_json::from_str::<serde_json::Value>(t).ok()?;
+        let top = v.as_object_mut()?;
+        if let Some(hooks) = top.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+            for event in [START, PROMPT] {
+                if hooks.get(event).and_then(|e| e.as_array()).is_some_and(|e| e.is_empty()) {
+                    hooks.remove(event);
+                }
+            }
+            if hooks.is_empty() {
+                top.remove("hooks");
+            }
+        }
+        Some(v)
+    };
+    bare(a).is_some_and(|a| bare(b) == Some(a))
+}
+
+/// `text` (`p`: taken apart) with the two lines for `exe`, or without them; `own`: without the user's own hook, too;
+/// `back`: with this one.
+fn edited(text: &str, p: &Parts, exe: Option<&Path>, own: bool, back: &OwnHook) -> Result<String, String> {
     let mut start: Vec<String> = Vec::new();
-    for e in &p.start {
-        if is_ours(e) {
+    let mut prompt: Vec<String> = Vec::new();
+    let all = p.start.iter().map(|e| (e, ARG)).chain(p.prompt.iter().map(|e| (e, ARG_CHANGED)));
+    for (e, arg) in all {
+        if is_ours(e, arg) {
             continue;
         }
+        let to = if arg == ARG { &mut start } else { &mut prompt };
         if own && is_own(e) {
             // The others in its entry stay.
             let mut v: serde_json::Value = serde_json::from_str(e.get()).map_err(|e| e.to_string())?;
             let list = v.get_mut("hooks").and_then(|h| h.as_array_mut()).ok_or("hooks")?;
-            list.retain(|h| !names_own(&h.to_string()));
+            list.retain(|h| !names_own(&words(h).join(" ")));
             if !list.is_empty() {
-                start.push(serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?.replace('\n', "\n      "));
+                to.push(serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?.replace('\n', "\n      "));
             }
             continue;
         }
-        start.push(e.get().to_string());
+        to.push(e.get().to_string());
+    }
+    for (entries, back) in [(&mut start, &back.start), (&mut prompt, &back.prompt)] {
+        for v in back {
+            entries.push(serde_json::to_string_pretty(v).map_err(|e| e.to_string())?.replace('\n', "\n      "));
+        }
     }
     if let Some(exe) = exe {
-        let line = serde_json::json!({ "hooks": [{ "type": "command", "command": spelled(exe), "args": [ARG], "timeout": 20 }] });
-        start.push(serde_json::to_string_pretty(&line).map_err(|e| e.to_string())?.replace('\n', "\n      "));
+        for (entries, arg) in [(&mut start, ARG), (&mut prompt, ARG_CHANGED)] {
+            let line = serde_json::json!({ "hooks": [{ "type": "command", "command": spelled(exe), "args": [arg], "timeout": 20 }] });
+            entries.push(serde_json::to_string_pretty(&line).map_err(|e| e.to_string())?.replace('\n', "\n      "));
+        }
     }
     // Each level as Claude Code writes it, two spaces deeper than the one around it; what is inside stays as it was.
     let object = |m: Vec<(String, String)>, deep: &str| {
@@ -526,27 +736,37 @@ pub fn set_link(dir: &Path, exe: Option<&Path>, own: bool) -> Result<(), String>
         }
         out
     };
-    let start = (!start.is_empty()).then(|| format!("[\n      {}\n    ]", start.join(",\n      ")));
-    let hooks = with(&p.hooks, "SessionStart", start);
+    // (An event that has none of ours before or after stays as it is written.)
+    let list = |event: &str, was: &[&RawValue], now: Vec<String>| -> Option<String> {
+        if was.iter().map(|e| e.get()).eq(now.iter().map(String::as_str)) {
+            return p.hooks.iter().find(|m| m.0 == event).map(|m| m.1.get().to_string());
+        }
+        (!now.is_empty()).then(|| format!("[\n      {}\n    ]", now.join(",\n      ")))
+    };
+    let mut hooks: Vec<(String, String)> = with(&p.hooks, START, list(START, &p.start, start));
+    let prompt = list(PROMPT, &p.prompt, prompt);
+    match hooks.iter().position(|h| h.0 == PROMPT) {
+        Some(i) => match prompt {
+            Some(v) => hooks[i].1 = v,
+            None => drop(hooks.remove(i)),
+        },
+        None => hooks.extend(prompt.map(|v| (PROMPT.to_string(), v))),
+    }
     let top = with(&p.top, "hooks", (!hooks.is_empty()).then(|| object(hooks, "  ")));
     let mut new = if top.is_empty() { "{}".to_string() } else { object(top, "") };
     new.push('\n');
     if text.contains("\r\n") {
         new = new.replace("\r\n", "\n").replace('\n', "\r\n");
     }
-    // Read back before it is written: nothing but the line may be another.
+    // Read back before it is written: nothing but the lines may be another.
     let same = parts(&new).is_some_and(|n| {
-        let rest = |p: &Parts| -> Vec<(String, serde_json::Value)> { p.top.iter().filter(|m| m.0 != "hooks").chain(p.hooks.iter().filter(|m| m.0 != "SessionStart")).map(|(k, v)| (k.clone(), serde_json::from_str(v.get()).unwrap_or_default())).collect() };
-        rest(&n) == rest(&p)
+        let rest = |p: &Parts| -> Vec<(String, serde_json::Value)> { p.top.iter().filter(|m| m.0 != "hooks").chain(p.hooks.iter().filter(|m| m.0 != START && m.0 != PROMPT)).map(|(k, v)| (k.clone(), serde_json::from_str(v.get()).unwrap_or_default())).collect() };
+        rest(&n) == rest(p)
     });
     if !same {
         return Err("Claude Code 설정(settings.json)을 안전하게 고칠 수 없어 손대지 않았습니다".into());
     }
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    if !text.is_empty() {
-        std::fs::write(file.with_file_name("settings.json.before-mine"), &text).map_err(|e| format!("고치기 전 사본을 남기지 못해 손대지 않았습니다: {e}"))?;
-    }
-    crate::accounts::share::write_atomic(&file, new.as_bytes()).map_err(|e| format!("Claude Code 설정(settings.json)에 쓰지 못했습니다: {e}"))
+    Ok(new)
 }
 
 // ---- the models there are ----------------------------------------------------------------------------------------
@@ -768,12 +988,52 @@ mod tests {
         let now = std::fs::read_to_string(&f).unwrap();
         assert!(now.contains("\"alpha\": {\"b\": 1.50, \"a\": \"\\u00e9\"}") && now.contains("[{ \"hooks\": [ {\"type\":\"command\",\"command\":\"x\"} ] }]") && now.find("zeta") < now.find("model"), "{now}");
         assert_eq!(std::fs::read_to_string(d.join("settings.json.before-mine")).unwrap(), text, "kept as it was");
-        // Again, and from another place: one line, not two.
+        // Again, and from another place: one line for each event, not two.
         set_link(&d, Some(Path::new("D:\\m.exe")), false).unwrap();
-        assert_eq!(std::fs::read_to_string(&f).unwrap().matches(ARG).count(), 1);
+        let now = std::fs::read_to_string(&f).unwrap();
+        assert_eq!((now.matches(ARG).count(), now.matches(ARG_CHANGED).count()), (1, 1));
         assert_eq!(link(&d, Path::new("d:\\M.exe")), Link::Yes);
         set_link(&d, None, false).unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), text, "taken out, the file is what it was");
+        // As an earlier mine put it in (one line): seen, made two, and gone again.
+        let early = "{\n  \"hooks\": {\n    \"SessionStart\": [\n      {\"hooks\": [{\"type\": \"command\", \"command\": \"C:/Mine Dir/mine-native.exe\", \"args\": [\"--orchestration-rules\"], \"timeout\": 20}]}\n    ]\n  }\n}\n";
+        std::fs::write(&f, early).unwrap();
+        assert_eq!(link(&d, exe), Link::Moved);
+        set_link(&d, Some(exe), false).unwrap();
+        assert_eq!(link(&d, exe), Link::Yes);
+        set_link(&d, None, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{}\n");
+        // However it is written, and with prompts of the user's own: letter for letter as before.
+        for text in [
+            "{\"model\":\"opus\",\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"p\"}]}]}}",
+            "{\r\n\t\"hooks\": {\r\n\t\t\"UserPromptSubmit\": [ ],\r\n\t\t\"SessionStart\": [{\"hooks\": []}]\r\n\t},\r\n\t\"n\": 1.50\r\n}",
+            "{\n    \"hooks\": {}\n}",
+            "\u{feff}{ \"model\": \"opus\" }",
+        ] {
+            std::fs::write(&f, text).unwrap();
+            set_link(&d, Some(exe), false).unwrap();
+            assert_eq!(link(&d, exe), Link::Yes, "{text}");
+            assert!(!text.contains("\"p\"") || std::fs::read_to_string(&f).unwrap().contains("{\"type\":\"command\",\"command\":\"p\"}"));
+            // (Moved and connected again meanwhile, too.)
+            set_link(&d, Some(Path::new("D:\\m.exe")), false).unwrap();
+            set_link(&d, None, false).unwrap();
+            assert_eq!(link(&d, exe), Link::No);
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
+        }
+        // Something else changed while it was connected: that stays, and the file from right before is kept.
+        std::fs::write(&f, "{\"model\":\"opus\"}").unwrap();
+        set_link(&d, Some(exe), false).unwrap();
+        let changed = std::fs::read_to_string(&f).unwrap().replace("opus", "haiku");
+        std::fs::write(&f, &changed).unwrap();
+        set_link(&d, None, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{\n  \"model\": \"haiku\"\n}\n");
+        assert_eq!(std::fs::read_to_string(d.join("settings.json.before-mine")).unwrap(), changed);
+        // Another program's words are not ours.
+        let other = "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"o.exe\",\"args\":[\"no --orchestration-changed\"]}]}]}}";
+        std::fs::write(&f, other).unwrap();
+        assert_eq!(link(&d, exe), Link::No);
+        set_link(&d, None, false).unwrap();
+        assert!(std::fs::read_to_string(&f).unwrap().contains("no --orchestration-changed"));
         // No file, no hooks: made, and gone again without a trace of ours.
         let d = dir("b");
         set_link(&d, Some(exe), false).unwrap();
@@ -790,6 +1050,55 @@ mod tests {
     }
 
     #[test]
+    fn a_session_is_told_once_and_again_when_a_choice_is_another() {
+        let d = dir("told");
+        let f = d.join("settings.toml");
+        let set = |t: &str| std::fs::write(&f, format!("[orchestration]\n{t}\n")).unwrap();
+        let said = |changed: bool, id: &str| {
+            let s = say(changed, &f, &d, &format!("{{\"session_id\":\"{id}\",\"prompt\":\"x\"}}"), all)?;
+            let v: serde_json::Value = serde_json::from_str(&s.text).unwrap();
+            s.handed();
+            let h = &v["hookSpecificOutput"];
+            Some((h["hookEventName"].as_str().unwrap().to_string(), h["additionalContext"].as_str().unwrap().to_string()))
+        };
+        set("plan_depth = \"high\"");
+        assert_eq!(said(false, "a-1").unwrap().0, "SessionStart");
+        assert_eq!(said(true, "a-1"), None, "it has them");
+        // What is not in the rules is nothing new; a choice is, once.
+        set("plan_depth = \"high\"\nshow_tracks = true");
+        assert_eq!(said(true, "a-1"), None);
+        set("plan_depth = \"low\"");
+        let (event, text) = said(true, "a-1").unwrap();
+        assert!(event == "UserPromptSubmit" && text.starts_with("[mine 설정이 바뀜]") && text.contains("--effort low") && text.chars().count() < 6000, "{text}");
+        assert_eq!(said(true, "a-1"), None);
+        // One that was open before it was connected gets them with its next prompt.
+        assert!(said(true, "b").is_some() && said(true, "b").is_none());
+        // Nothing where it cannot be kept (or it would come every time), nor from a file being written.
+        assert_eq!(said(true, "../x"), None);
+        assert!(say(true, &f, &d, "", all).is_none());
+        // Made but never handed over (ended in between): said again.
+        assert!(say(true, &f, &d, "{\"session_id\":\"c\"}", all).is_some() && said(true, "c").is_some() && said(true, "c").is_none());
+        // Forgotten after a month unless still in use; what is not ours in that folder is let be.
+        let kept = |n: &str| d.join("orchestration").join(n);
+        std::fs::write(kept("notes.txt"), "mine").unwrap();
+        let date = |n: &str, days: u64| std::fs::File::options().write(true).open(kept(n)).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86400)).unwrap();
+        for (n, days) in [("notes.txt", 40), ("b", 40), ("c", 20)] {
+            date(n, days);
+        }
+        assert_eq!(said(true, "c"), None);
+        date("a-1", 29);
+        assert!(!older(&kept("c"), 1) && said(false, "d").is_some());
+        assert_eq!(["notes.txt", "b", "c", "a-1"].map(|n| kept(n).exists()), [true, false, true, true]);
+        assert!(say(false, &f, &d, "", all).is_some(), "a start is told all the same");
+        std::fs::write(&f, "[orchestration\nplan").unwrap();
+        assert_eq!(said(true, "a-1"), None);
+        // A hook of the user's own speaks for itself.
+        set("plan_depth = \"max\"");
+        std::fs::write(d.join("settings.json"), "{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x mine-orchestration.ps1\"}]}]}}").unwrap();
+        assert_eq!((said(true, "a-1"), said(false, "a-1")), (None, None));
+    }
+
+    #[test]
     fn a_hook_of_the_users_own_is_seen_and_replaced_only_when_asked() {
         let (exe, d) = (Path::new("C:\\m\\mine-native.exe"), dir("own"));
         let text = "{\n  \"hooks\": {\n    \"SessionStart\": [\n      {\n        \"hooks\": [\n          {\"type\": \"command\", \"command\": \"powershell.exe -File C:/h/mine-orchestration.ps1\"},\n          {\"type\": \"command\", \"command\": \"python\", \"args\": [\"note.py\"]}\n        ]\n      }\n    ]\n  }\n}\n";
@@ -803,6 +1112,26 @@ mod tests {
         set_link(&d, Some(exe), true).unwrap();
         let now = std::fs::read_to_string(d.join("settings.json")).unwrap();
         assert!(link(&d, exe) == Link::Yes && now.contains("note.py") && !names_own(&now), "{now}");
+        // Taken out: the file is as it was, and so is the hook.
+        let (f, was) = (d.join("settings.json"), text.replace("mine-orch", "Mine-Orch"));
+        set_link(&d, None, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), was);
+        // Other settings changed and mine moved in between: those stay, and the hook comes back all the same.
+        set_link(&d, Some(exe), true).unwrap();
+        std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replacen('{', "{\n  \"model\": \"haiku\",", 1)).unwrap();
+        set_link(&d, Some(Path::new("D:\\m.exe")), false).unwrap();
+        set_link(&d, None, false).unwrap();
+        let now = std::fs::read_to_string(&f).unwrap();
+        assert!(link(&d, exe) == Link::Own && now.contains("haiku") && now.matches("note.py").count() == 1 && now.matches("Mine-Orch").count() == 1, "{now}");
+        assert!(!d.join("settings.json.own-hook").exists() && !own_with_prompts(&d));
+        // Under the other event, beside a program that only speaks of it.
+        let text = "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x mine-orchestration.ps1\"},{\"type\":\"command\",\"command\":\"o.exe\",\"statusMessage\":\"mine-orchestration\"}]}]}}";
+        std::fs::write(&f, text).unwrap();
+        assert!(link(&d, exe) == Link::Own && own_with_prompts(&d) && set_link(&d, Some(exe), false).is_err());
+        set_link(&d, Some(exe), true).unwrap();
+        assert!(link(&d, exe) == Link::Yes && std::fs::read_to_string(&f).unwrap().contains("o.exe"));
+        set_link(&d, None, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
     }
 
     #[test]

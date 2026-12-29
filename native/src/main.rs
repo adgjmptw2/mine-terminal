@@ -47,7 +47,7 @@ mod wallpaper_seed;
 mod workspace;
 mod workspace_model;
 
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -84,11 +84,24 @@ fn data_arg_ok(d: &str) -> bool {
     name || whole
 }
 
+/// What Claude Code says to a hook on stdin ("" when someone typed the command).
+fn hook_input() -> String {
+    let mut said = Vec::new();
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        let _ = stdin.lock().take(64 << 20).read_to_end(&mut said);
+    }
+    String::from_utf8(said).unwrap_or_default()
+}
+
 fn main() {
     // Asked by Claude Code for the rules of the settings (nook::orchestration): printed, and that is all.
-    if std::env::args_os().nth(1).is_some_and(|a| a == nook::orchestration::ARG) {
-        if let Some(rules) = Some(()).filter(|_| !COMPANY).and_then(|_| nook::orchestration::hook_output()) {
-            let _ = std::io::stdout().write_all(rules.as_bytes());
+    if let Some(event) = std::env::args_os().nth(1).and_then(|a| [nook::orchestration::ARG, nook::orchestration::ARG_CHANGED].into_iter().find(|x| a == *x)) {
+        if !COMPANY && let Some(rules) = nook::orchestration::hook_output(event, hook_input) {
+            let mut out = std::io::stdout();
+            if out.write_all(rules.text.as_bytes()).and_then(|_| out.flush()).is_ok() {
+                rules.handed();
+            }
         }
         return;
     }
