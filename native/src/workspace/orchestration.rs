@@ -183,11 +183,15 @@ impl Workspace {
             return;
         }
         let exe = exe();
-        if let Err(e) = orch::set_link(&Vendor::Claude.default_dir(), on.then_some(exe.as_path()), own) {
-            self.notice(e, cx);
-        } else {
-            // The accounts whose settings mine shares get it (or lose it) now, not at their next tab.
-            self.accounts.iter().filter(|a| a.vendor == Vendor::Claude).for_each(accounts::provision);
+        match orch::set_link(&Vendor::Claude.default_dir(), on.then_some(exe.as_path()), own) {
+            Err(e) => self.notice(e, cx),
+            Ok(besides) => {
+                // The accounts whose settings mine shares get it (or lose it) now, not at their next tab.
+                self.accounts.iter().filter(|a| a.vendor == Vendor::Claude).for_each(accounts::provision);
+                if let Some(besides) = besides {
+                    self.notice(besides, cx);
+                }
+            }
         }
         self.orch_look(cx);
     }

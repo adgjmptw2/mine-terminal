@@ -131,7 +131,13 @@ pub fn scrub(s: &str) -> String {
     };
     // What stands after a name first: a rule below that takes the word after its own could take a name away from its
     // value.
-    let mut out = hide(s, &secrets(s));
+    let read = s.replace(KEPT, "\"").replace([CODE, OPEN, LINE], " ");
+    let mut found = secrets(&read);
+    if s.contains([KEPT, CODE, OPEN]) {
+        found.extend(secrets(s));
+        found.sort_unstable();
+    }
+    let mut out = hide(&read, &found);
     for (re, to) in RULES.iter() {
         out = re.replace_all(&out, *to).into_owned();
     }
@@ -152,17 +158,28 @@ fn runs(s: &str) -> Vec<(usize, usize)> {
     RUN.find_iter(s).filter(|m| mixed(m.as_str())).map(|m| (m.start(), m.end())).collect()
 }
 
+const NAME: &str = r#"(?:pass(?:word|wd|phrase)?|pwd|secret|token|credential|authorization|(?:api|access)[ _-]?key|비밀번호|비번|암호|토큰|인증 ?키|API ?키)"#;
+static NAMES: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?i){NAME}")).unwrap());
+
+/// Left where a mark was that may have been PowerShell's "`", which keeps a quote within its text ("a`" b"): without it
+/// the text would seem to end there. One letter each, as what [`scrub`] reads them as. A quote after a "`"; a piece of
+/// `code` that began with one; and one that ends within a quoted text, which goes on after it.
+const KEPT: char = '\u{1}';
+const CODE: char = '\u{2}';
+const OPEN: char = '\u{3}';
+/// Where lines were put together. What stands after a name may be on the line after it; a text that only seems to be open
+/// ends with its line.
+const LINE: char = '\u{b}';
+
 /// Where secrets stand in `s`, by the name before them or by their looks: from, to, in order (some lie over others).
 /// Everything is looked for in the text as it was said, so that nothing found hides another. What follows a name is
 /// taken up to the next word in Korean: a scheme ("Bearer", or one never heard of), another name and the value itself
 /// cannot be told apart.
 fn secrets(s: &str) -> Vec<(usize, usize)> {
-    const NAME: &str = r#"(?:pass(?:word|wd|phrase)?|pwd|secret|token|credential|authorization|(?:api|access)[ _-]?key|비밀번호|비번|암호|토큰|인증 ?키|API ?키)"#;
-    // A quote that is never closed goes on to the line's end, and so does one with a quote in it (written twice, or
-    // after a backslash).
-    const WORD: &str = r#"(?:"(?:[^"\n]*(?:\\"|"")[^\n]*|[^"\n]*(?:"\S*)?)|'(?:[^'\n]*(?:\\'|'')[^\n]*|[^'\n]*(?:'\S*)?)|\S+)"#;
-    const MORE: &str = r#"(?:\s+(?:"(?:[^"\n]*(?:\\"|"")[^\n]*|[^"\n]*(?:"\S*)?)|'(?:[^'\n]*(?:\\'|'')[^\n]*|[^'\n]*(?:'\S*)?)|[^\s가-힣ㄱ-ㅎㅏ-ㅣ]\S*))*"#;
-    static NAMES: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?i){NAME}")).unwrap());
+    // A quote that is never closed goes on to the line's end, and so does one with a quote in it (written twice, after a
+    // backslash, or as PowerShell does after a "`": [`KEPT`]).
+    const WORD: &str = r#"(?:"(?:[^"\n]*(?:\\"|""|`"|[\x01\x02])[^\n\x0B]*|[^"\n]*(?:"\S*)?)|\S*(?:`"|[\x01\x02])[^\n\x0B]*|'(?:[^'\n]*(?:\\'|'')[^\n]*|[^'\n]*(?:'\S*)?)|\S+)"#;
+    const MORE: &str = r#"(?:\s+(?:"(?:[^"\n]*(?:\\"|""|`"|[\x01\x02])[^\n\x0B]*|[^"\n]*(?:"\S*)?)|(?:[^\s가-힣ㄱ-ㅎㅏ-ㅣ]\S*)?(?:`"|[\x01\x02])[^\n\x0B]*|'(?:[^'\n]*(?:\\'|'')[^\n]*|[^'\n]*(?:'\S*)?)|[^\s가-힣ㄱ-ㅎㅏ-ㅣ]\S*))*"#;
     // How far after a name its ":" or "=" may stand, in letters.
     const FAR: usize = 28;
     // After ":" or "=": the value, and the same with more names before it ("비밀번호: 토큰: x").
@@ -185,6 +202,7 @@ fn secrets(s: &str) -> Vec<(usize, usize)> {
     static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(WORD).unwrap());
     let korean = |w: &str| w.starts_with(|c: char| matches!(c, '가'..='힣' | 'ㄱ'..='ㅣ'));
     let mut found = runs(s);
+    found.extend(s.match_indices(OPEN).map(|(i, _)| (i, s[i..].find(['\n', LINE]).map_or(s.len(), |n| i + n))));
     let mut addresses: Vec<(usize, usize)> = Vec::new();
     // Of the web ones: from, where their "://" ends, to.
     let mut webs: Vec<(usize, usize, usize)> = Vec::new();
@@ -297,7 +315,7 @@ fn secrets(s: &str) -> Vec<(usize, usize)> {
 
 /// Plain words of a message: no code blocks, tables, marks or tags the program added; one line, cut to `max`.
 pub fn plain(s: &str, max: usize) -> String {
-    cut(&one_line(&scrub(&bare(s, ' ', max * 3))), max)
+    cut(&one_line(&scrub(&bare(s, max * 3).replace('\n', &LINE.to_string()))), max)
 }
 
 fn one_line(s: &str) -> String {
@@ -311,8 +329,8 @@ pub fn report(s: &str) -> (String, String) {
     const WINDOW: usize = 1900;
     // A line that only notes something down may follow the question ("작업 기록: …").
     static NOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^:：.?!？]{1,30}[:：]\s").unwrap());
-    let all = bare(s, '\n', 60_000);
-    let head = cut(&one_line(&scrub(&all.replace('\n', " "))), MAX_REPORT);
+    let all = bare(s, 60_000);
+    let head = cut(&one_line(&scrub(&all.replace('\n', &LINE.to_string()))), MAX_REPORT);
     let mut lines: Vec<&str> = all.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     while lines.len() > 1 && NOTE.is_match(lines[lines.len() - 1]) && !lines[lines.len() - 1].ends_with(['?', '？']) {
         lines.pop();
@@ -320,10 +338,10 @@ pub fn report(s: &str) -> (String, String) {
     if !lines.last().is_some_and(|l| l.ends_with(['?', '？'])) {
         return (head, String::new());
     }
-    let to = lines.join(" ");
+    let to = lines.join(&LINE.to_string());
     // From a whole word on: half a key would not be known as one.
     let end = match to.char_indices().rev().nth(WINDOW) {
-        Some((i, _)) => to[i..].split_once(' ').map_or("", |x| x.1),
+        Some((i, _)) => to[i..].split_once([' ', LINE]).map_or("", |x| x.1),
         None => &to,
     };
     let mut end = one_line(&scrub(end));
@@ -341,22 +359,86 @@ pub fn report(s: &str) -> (String, String) {
     (head, asks)
 }
 
-/// The words of `s` without code blocks, tables and marks, its lines ended with `sep`; about `max` characters. Not
-/// cleaned of secrets yet.
-fn bare(s: &str, sep: char, max: usize) -> String {
-    static BLOCKS: LazyLock<Regex> = LazyLock::new(|| {
-        // "~~~" is a fence only where a line begins with it ("좋아~~~ 이것도"), and one that is never closed only when no
-        // Korean follows it there. As long a one closes it, or a longer (the longest tried first: six count as more).
-        const OPEN: &str = r"^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*";
-        let closed: String = [6, 5, 4, 3].map(|n| format!(r"(?m:{OPEN}~{{{n},}}[^\n]*\n(?:.*?\n)??[ \t>]*~{{{n},}}[ \t]*\r?$)|")).concat();
-        Regex::new(&(format!(r"(?s){closed}(?m:{OPEN}~{{3,}}[^\n가-힣ㄱ-ㅎㅏ-ㅣ]*$).*") + r"|```.*?(?:```|$)|<system-reminder>.*?(?:</system-reminder>|$)|<pasted_content[^>]*>.*?(?:</pasted_content[^>]*>|$)")).unwrap()
+/// `s` with a space for each block of code, and for what the program added.
+fn without_blocks(s: &str) -> String {
+    // "~~~" is a fence only where a line begins with it ("좋아~~~ 이것도"), and so is one of more than three "`".
+    static OPENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)(?m:^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*(?:(?P<wave>~{3,})[^\n]*|(?P<tick>`{4,})[^`\n]*)$)|```.*?(?:```|$)|<system-reminder>.*?(?:</system-reminder>|$)|<pasted_content[^>]*>.*?(?:</pasted_content[^>]*>|$)").unwrap()
     });
+    static CLOSES: LazyLock<[Regex; 2]> = LazyLock::new(|| ["~", "`"].map(|c| Regex::new(&format!(r"(?m)^[ \t>]*({c}{{3,}})[ \t]*\r?$")).unwrap()));
+    // Of each kind: from, to, how long, and how long the longest is from there on.
+    let closes = CLOSES.each_ref().map(|re| {
+        let mut all: Vec<(usize, usize, usize, usize)> = re.captures_iter(s).map(|c| (c.get(0).unwrap().start(), c.get(0).unwrap().end(), c[1].len(), 0)).collect();
+        all.iter_mut().rev().fold(0, |longest, x| {
+            x.3 = longest.max(x.2);
+            x.3
+        });
+        all
+    });
+    let close = |from: usize, fence: &str| {
+        let all = &closes[usize::from(fence.starts_with('`'))];
+        let next = &all[all.partition_point(|x| x.0 < from)..];
+        next.first().filter(|x| x.3 >= fence.len()).and_then(|_| next.iter().find(|x| x.2 >= fence.len())).map(|x| x.1)
+    };
+    let (mut out, mut at) = (String::new(), 0);
+    while let Some(c) = OPENS.captures_at(s, at) {
+        let all = c.get(0).unwrap();
+        let end = match c.name("wave").or(c.name("tick")) {
+            None => all.end(),
+            // As long a one closes it, or a longer. "~~~" that is never closed is one only when no Korean follows it.
+            Some(f) => match close(all.end(), f.as_str()) {
+                Some(end) => end,
+                None if f.as_str().starts_with('`') || !s[f.end()..all.end()].contains(|c| matches!(c, '가'..='힣' | 'ㄱ'..='ㅣ')) => s.len(),
+                None => {
+                    out.push_str(&s[at..f.end()]);
+                    at = f.end();
+                    continue;
+                }
+            },
+        };
+        out.push_str(&s[at..all.start()]);
+        out.push(' ');
+        at = end;
+    }
+    out.push_str(&s[at..]);
+    out
+}
+
+/// `line` with [`KEPT`] for each quote after a "`"; not for the one that ends a text which is all `code` ("`a.rs`"), where
+/// no other follows it that would.
+fn kept(line: &str) -> String {
+    let (mut out, mut at) = (String::with_capacity(line.len()), 0);
+    for (i, _) in line.match_indices("`\"") {
+        let code = line[..i].rfind('`').is_some_and(|from| line[..from].ends_with('"') && !line[from..i].contains('"') && i - from > 2);
+        out.push_str(&line[at..=i]);
+        out.push(if code && !line[i + 2..].contains('"') { '"' } else { KEPT });
+        at = i + 2;
+    }
+    out + &line[at..]
+}
+
+/// The words of `s` without code blocks, tables and marks, each line ended; about `max` characters. Not cleaned of
+/// secrets yet.
+fn bare(s: &str, max: usize) -> String {
     static MARKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
-    let s = BLOCKS.replace_all(s, " ");
+    let s: String = without_blocks(s).split_inclusive('\n').map(kept).collect();
     let s = MARKS.replace_all(&s, "$1");
     // Words in `marks`: a name stays, a command or a piece of code goes.
     static INLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]*)`").unwrap());
-    let s = INLINE.replace_all(&s, |c: &regex::Captures| if c[1].trim().contains(char::is_whitespace) || c[1].chars().count() > 60 { " ".to_string() } else { c[1].to_string() });
+    let s = INLINE.replace_all(&s, |c: &regex::Captures| {
+        if !c[1].trim().contains(char::is_whitespace) && c[1].chars().count() <= 60 {
+            return c[1].to_string();
+        }
+        // Its second "`" may have been PowerShell's: then a letter or the like follows it at once, and a text is open there
+        // (its quotes are odd, from its beginning or from a name on; before a quote, with a name one is enough).
+        let after = &s[c.get(0).unwrap().end()..];
+        let quotes = |t: &str| t.matches(['"', KEPT]).count() - t.matches("\\\"").count();
+        let kept = after.starts_with(KEPT);
+        let open = (kept || after.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '$' | '\'' | '`')))
+            && (quotes(&c[1]) % 2 == 1 || NAMES.find_iter(&c[1]).map(|m| quotes(&c[1][m.end()..])).any(|n| n % 2 == 1 || kept && n > 0));
+        let whole = quotes(&c[1]) == 2 && c[1].ends_with('"');
+        (if open { OPEN } else if c[1].starts_with(KEPT) && !whole { CODE } else { ' ' }).to_string()
+    });
     static LEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[#>*\-]+\s+)+").unwrap());
     let (mut out, mut n) = (String::new(), 0);
     for l in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('|') && !l.starts_with("---")) {
@@ -364,7 +446,7 @@ fn bare(s: &str, sep: char, max: usize) -> String {
         let l = LEAD.replace(l, "");
         out.push_str(&l.replace(['*', '`'], ""));
         n += l.chars().count() + 1;
-        out.push(sep);
+        out.push('\n');
         if n > max {
             break;
         }
@@ -1659,6 +1741,36 @@ mod tests {
         for same in ["--password를 바꾸는 화면", "refresh-token logic", "reset-password 화면", "-비밀번호 찾기 화면", "x -PassThru 결과 보기"] {
             assert_eq!(scrub(same), same);
         }
+        // PowerShell keeps a quote in its text with a "`", which is a mark in Claude's words.
+        for x in ["x -Password \"a`\" 단풍!\"", "x -Password \"a`\" 단풍`\" 단풍\" 로", "x -Password \"`$a`\" 단풍\"", "x -Password \"`\" 단풍\"", "비밀번호는 \"a`\" 단풍\" 야", "\"이름\" 다음에 -Password \"a`\" 단풍\"", "비밀번호는 \"`단풍 maple`\" 야", "비밀번호는 `\"단풍 단풍\"` 야", "5\" 화면 비밀번호는 `\"단풍 단풍\"` 야", "가\nx -Password \"a`\" 단풍!\"\n나", "5\" 화면 -Password \"`n`\"a 단풍\"", "`x -Password \"a`\" 단풍!\"` 로 접속", "``x -Password \"a`\" 단풍!\"`` 로 접속", "`x -Password \"a`\" 하나!\"`\n`x -Password \"b`\" 단풍!\"`", "x -User \"`$a b\" -Password \"c`\" 단풍!\"", "x -User \"`$a b\" -Password \"c`$d 단풍!\"", "`x -Sep '\"' -Password \"a`\" 단풍!\"`", "`x -Password \"a\\\"b`\" 단풍!\"`", "비밀번호는 `a`\" 단풍` 야", "비밀번호: a`\" 단풍", "`curl -u \"admin:a`\" 단풍!\" https://example.com`", "`curl -u \"admin:a`$b 단풍!\" https://example.com`", "`curl -u \"admin:a\\\"b`\" 단풍!\" https://example.com`", "`x -User \"token\" -Password \"a`$b 단풍!\"`", "x -User \"`$a token\" -Password \"b`$c 단풍!\"", "x -Password \"my token`$b 단풍!\""] {
+            // (Without a name before it, only where the marks are taken away.)
+            for s in [if x.contains("curl") { String::new() } else { scrub(x) }, plain(x, 200), report(x).0, report(&format!("{x} 할까요?")).1] {
+                assert!(!s.contains("단풍") && !s.contains("maple") && !s.contains([KEPT, CODE, OPEN]), "{x} -> {s}");
+            }
+        }
+        for (x, y) in [
+            ("방금 `git commit -m \"fix token\"` 으로 커밋하고 `rg \"secret\" src/`로 찾았어요", "방금 으로 커밋하고 로 찾았어요"),
+            ("`git commit -m \"fix token\"`\n시험도 통과", "시험도 통과"),
+            ("`let msg = \"비밀번호를 입력하세요\";` 문구를 고침", "문구를 고침"),
+            ("API 키 파일: \"`config.toml`\"을 고치고 시험까지 마침", "API 키 파일: [가림] 고치고 시험까지 마침"),
+            ("API 키 문구: `\"Invalid key\"` 로 바꿈", "API 키 문구: [가림] 바꿈"),
+            ("x -Password \"a`\" b!\"\n설정을 저장했어요.\n배포할까요?", "x -Password [가림] 설정을 저장했어요. 배포할까요?"),
+            ("`x -Password \"a`\" b!\"`\n설정을 저장했어요.", "[가림] 설정을 저장했어요."),
+            ("토큰 칸 이름을 \"`이름`\"으로 바꿨어요", "토큰 칸 이름을 \"이름\"으로 바꿨어요"), ("\"`a.rs`\"와 token 화면", "\"a.rs\"와 token 화면"), ("그는 \"a`\" 했다\"고 씀", "그는 \"a\" 했다\"고 씀")] {
+            assert_eq!(plain(x, 200), y);
+        }
+        // Many lines are scrubbed each by itself, too.
+        assert!(!scrub(&bare("`x -Password \"a`\" 하나!\"`\n`x -Password \"b`\" 단풍!\"`", 200)).contains("단풍"));
+        // A fence is closed by one as long, however long it is.
+        let t = std::time::Instant::now();
+        assert_eq!(plain(&"~~~\n~~~\n".repeat(50_000), 200), "");
+        plain(&("~~~~ 가\n".repeat(50_000) + &"~~~\n".repeat(50_000)), 200);
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+        for x in ["가 나\n~~~~\n~~~\nhidden", "가\n~~~~~~~~\n~~~~~~\nhidden\n~~~~~~~~\n나", "가\n~~~~~~~\n~~~~~~\nhidden\n~~~~~~~~~\n나", "가 나\n~~~~~~~~\n~~~~~~~\nhidden\n~~~", "가 나\n~~~~ 예시\n~~~\nhidden", "가\n~~~~\n~~~\nhidden\n~~~\nhidden\n~~~~\n나", "가\n````markdown\n```\nhidden\n```\n````\n나", "가 나\n`````\n````\nhidden\n```\nhidden", "가\n~~~~\n````\nhidden\n~~~~\n나", "가 나\n~~~ `x`\nhidden"] {
+            let p = plain(x, 200);
+            assert!(!p.contains("hidden") && p.contains('나') && p.contains('가'), "{x:?} -> {p}");
+        }
+        assert_eq!(plain("~~~ 가\n~~~ 나\n다", 200), "~~~ 가 ~~~ 나 다");
         // "~~~" around code, however it stands there; in a sentence it is none.
         for x in ["가\n~~~\nhidden\n~~~\n나", "가\r\n~~~rust\r\nhidden\r\n~~~\r\n나", "가\n  ~~~ js 예시\nhidden\n  ~~~~\n나", "> ~~~\n> hidden\n> ~~~\n나 가", "- ~~~sh\n  hidden\n  ~~~\n나 가", "- > ~~~sh\n  > hidden\n  > ~~~\n나 가", "1. - ~~~\nhidden\n~~~\n나 가", "가\n~~~~\n```\n~~~\nhidden\n```\n~~~~\n나", "가\n~~~~~\n~~~\nhidden\n~~~~\nhidden\n~~~~~~\n나", "나 가\n~~~\nhidden 한글", "나 가\n~~~", "가\n~~~\n~~~\n나", "가\n~~~\nhidden\n```\nhidden\n~~~\n나", "가\n~~~\n좋아~~~ hidden\n~~~\n나"] {
             let p = plain(x, 200);
