@@ -92,6 +92,7 @@ pub fn scrub(s: &str) -> String {
         [
             // A web address keeps its site only (its path and query can carry an id or a key).
             (WEB, "$1$2"),
+            (ADDRESS, "$1$2"),
             // Keys by their well-known beginnings.
             (r"(?i)\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abprs])[-_][A-Za-z0-9_\-]{8,}", "[가림]"),
             (r"\b(?:npm|hf|pat|key)_[A-Za-z0-9]{20,}", "[가림]"),
@@ -138,7 +139,11 @@ pub fn scrub(s: &str) -> String {
 }
 
 /// A web address: its beginning, its site (with its port), and all the rest up to a space.
-const WEB: &str = r"(?i)\b(https?://)(?:[^\s/@]*@)?([^\s/?#\[:=]*(?::\d{1,5}\b)?)[^\s]*";
+const WEB: &str = r"(?i)((?:https?|\bwss?)://)(?:[^\s/]*@)?([^\s/?#\[:=]*(?::\d{1,5}\b)?)[^\s]*";
+
+/// Any other address, a database's above all ("postgresql://name:password@site:5432/x"). Who signs in is everything up
+/// to the last "@": a password there is often written with its "/" and "@" as they are.
+const ADDRESS: &str = r"(?i)([a-z][a-z0-9+.\-]*://)(?:\S*@)?([^\s/?#\[:=]*(?::\d{1,5}\b)?)\S*";
 
 /// Long runs of letters and digits mixed (a hash, a token); a long plain word or a path stays.
 fn runs(s: &str) -> Vec<(usize, usize)> {
@@ -173,17 +178,49 @@ fn secrets(s: &str) -> Vec<(usize, usize)> {
     static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?-u:\b)(?:bearer\s+\S+|authorization["']?\s*[:=：]\s*\S+(?:\s+\S+)?)"#).unwrap());
     // A telephone or a card number, its parts written apart: not half of it.
     static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)(?:01\d[- .]?\d{3,4}[- .]?\d{4}|(?:\d[ -]?){15,16})(?-u:\b)").unwrap());
-    static SITE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&WEB.replace(r"\b", r"(?-u:\b)")).unwrap());
+    static SITES: LazyLock<[Regex; 2]> = LazyLock::new(|| [WEB, ADDRESS].map(|re| Regex::new(&re.replace(r"\b", r"(?-u:\b)")).unwrap()));
+    // The same without a beginning, as Go's MySQL driver takes it ("name:password@tcp(site:3306)/x", "name:password@/x"),
+    // and Oracle's ("jdbc:oracle:thin:name/password@site:1521:x").
+    static DSN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)[^\s"'{}()\[\],]+:\S*[^\s"'{}()\[\],:]\S*@(?:[a-z][a-z0-9_.\-]*\(|(?:tcp|udp|unix)[46]?/|/)\S*|jdbc:[a-z0-9:._\-]+:[^\s/]\S*@\S*"#).unwrap());
     static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(WORD).unwrap());
     let korean = |w: &str| w.starts_with(|c: char| matches!(c, '가'..='힣' | 'ㄱ'..='ㅣ'));
     let mut found = runs(s);
-    for c in SITE.captures_iter(s) {
-        // Of a web address who signs in, and all after the site. A run that is within it is a part of these, or stays
-        // until the end: it would take the site along.
+    let mut addresses: Vec<(usize, usize)> = Vec::new();
+    // Of the web ones: from, where their "://" ends, to.
+    let mut webs: Vec<(usize, usize, usize)> = Vec::new();
+    for (web, c) in SITES.iter().enumerate().flat_map(|(i, re)| re.captures_iter(s).map(move |c| (i == 0, c))) {
+        // Of an address who signs in, and all after the site. A run that is within a web address is a part of these, or
+        // stays until the end: it would take the site along.
         let (all, by, site) = (c.get(0).unwrap(), c.get(1).unwrap(), c.get(2).unwrap());
-        found.retain(|r| r.0 < all.start() || r.1 > all.end());
+        if !web && webs.iter().any(|w| w.1 == by.end() || w.0 <= all.start() && all.end() <= w.2) {
+            // Looked at already, or in what goes with a web address.
+            continue;
+        }
+        addresses.push((all.start(), all.end()));
+        if web {
+            webs.push((all.start(), by.end(), all.end()));
+            found.retain(|r| r.0 < all.start() || r.1 > all.end());
+            // One has an "@" of its own after the site ("npmjs.com/package/@types/node"), and may have a password with a
+            // "/" there: then what stands before the "/" must look like a site, and with a port no other site follow.
+            if let Some((head, (_, last))) = s[by.end()..all.end()].split_once('/').and_then(|(head, tail)| Some((head, tail.rsplit_once('@')?))) {
+                let is_site = |s: &str| s.contains('.') || s.eq_ignore_ascii_case("localhost");
+                let head = head.rsplit('@').next().unwrap_or(head);
+                let sure = match head.split_once(':') {
+                    None => is_site(head),
+                    Some((host, port)) => {
+                        let is_port = port.starts_with(|c| matches!(c, '1'..='9')) && port.parse::<u16>().is_ok();
+                        let last = last.split(['/', '?', '#']).next().unwrap_or(last);
+                        is_port && is_site(host) && (host.eq_ignore_ascii_case("localhost") || !is_site(last.split(':').next().unwrap_or(last)) && !last.contains(':'))
+                    }
+                };
+                if !sure {
+                    found.push((by.end(), all.end()));
+                }
+            }
+        }
         found.extend([(by.end(), site.start()), (site.end(), all.end())].into_iter().filter(|p| p.0 < p.1));
     }
+    found.extend(DSN.find_iter(s).map(|m| (m.start(), m.end())).filter(|m| !webs.iter().any(|w| w.0 <= m.0 && m.1 <= w.2)));
     let (mut at, mut looked) = (0, 0);
     while let Some(n) = NAMES.find_at(s, at) {
         // From the next letter on: a name may stand in what is taken here.
@@ -250,7 +287,9 @@ fn secrets(s: &str) -> Vec<(usize, usize)> {
         }
         at = m.start() + m.as_str().chars().next().map_or(1, char::len_utf8);
     }
-    numbers.retain(|n| found.iter().any(|f| f.0 < n.1 && n.0 < f.1));
+    // One that an address ends in, or that stands a space after it, goes whole too: with the address cut to its site, its
+    // port would be read as the number's beginning, and the number's end left.
+    numbers.retain(|n| found.iter().copied().chain(addresses.iter().map(|a| (a.0, a.1 + 2))).any(|f| f.0 < n.1 && n.0 < f.1));
     found.extend(numbers);
     found.sort_unstable();
     found
@@ -1498,6 +1537,8 @@ mod tests {
             ("비밀번호: \"가 나 다", "나"),
             ("https://localhost/users/12345678?code=abc", "abc"),
             ("비밀번호 문의 010 1234 5678", "5678"),
+            ("mysql://u:p@010 1234 5678", "5678"),
+            ("http://localhost:3000 4111 1111 1111 1112", "1112"),
             ("비밀번호 문의 010 1234 5678", "1234"),
             ("메일 someone.x@example.co.kr 로", "someone"),
             (r"C:\Users\hong\dev\app 폴더", "hong"),
@@ -1581,6 +1622,33 @@ mod tests {
         let p = plain("## 끝\n**고쳤어요** `a.rs`\n```rust\nlet key = 1;\n```\n| 표 | x |\n[글](http://a.b/c)", 200);
         assert_eq!(p, "끝 고쳤어요 a.rs 글");
         assert_eq!(plain("`a.rs`와 `b.rs`를 고치고 `rm -rf /x --key 1`을 돌림", 200), "a.rs와 b.rs를 고치고 을 돌림");
+        // Who signs in to a database, however its address and the password are written.
+        for x in [
+            "postgresql://alice:maple88!@localhost:5432/db", "DB는postgres://alice:maple@db.local/x 야", "DB_postgres://alice:maple@h", "mongodb+srv://alice:maple@c0.ab1.mongodb.net/?w=1",
+            "redis://:maple@cache:6379/0", "jdbc:postgresql://h/db?user=alice&password=maple", "mysql+pymysql://alice:ma/ple@x:3306/db", "mysql://alice:9@maple/7@h/db", "postgres://alice:1234/maple@h/db",
+            "amqp://alice:단풍@h", "(\"postgres://alice:maple@h/db\")", "alice:maple@tcp(127.0.0.1:3306)/db", "DSN=alice:ma@ple@unix(/tmp/x.sock)/db", "https://alice:9@maple@h/x", "ftp://alice:maple@h/a@b/c",
+            "https://alice:ma/ple@es.local:9200", "https://alice:1234/maple@es.local:9200", "git+https://alice:1234/maple@github.com/o/r.git", "alice:maple@/mydb?parseTime=true", "alice:maple@tcp/mydb",
+            "alice:maple@cloudsqlconn(proj:asia:db)/app", "jdbc:oracle:thin:alice/maple@localhost:1521:orcl", "jdbc:oracle:thin:alice/maple@//db.local:1521/x", "postgres://alice:1234!http://x@db:5432/app", "x_https://alice:maple@h/x",
+            "jdbc:oracle:thin:alice/maple@tcps://adb.x.com:1522/orcl", "alice:maple/http://x@tcp(127.0.0.1:3306)/db", "alice:maple://x@tcp(h:1)/db", "https://alice.kim:1234/maple@es.local:9200", "aws://alice.kim:1234/maple@h",
+            "https://alice1234/maple5678@api.example.com/v1", "https://bob:9@maple/x@h/y",
+        ] {
+            for s in [scrub(x), plain(x, 200)] {
+                assert!(["alice", "maple", "ma/ple", "ple", "단풍", "1234"].iter().all(|w| !s.contains(w)), "{x} -> {s}");
+            }
+        }
+        for (x, y) in [
+            ("postgresql://localhost:5432/db 에 연결", "postgresql://localhost:5432 에 연결"),
+            ("https://npmjs.com/package/@types/node 설치", "https://npmjs.com 설치"),
+            ("http://localhost:5173/@fs/x", "http://localhost:5173"),
+            ("ws://localhost:5173/@/x 와 URL_https://a.com:80/b@c", "ws://localhost:5173 와 URL_https://a.com:80"),
+            ("git+https://github.com/o/r@v1.2 설치", "git+https://github.com 설치"),
+            ("http://localhost:4873/foo@1.2.3 와 https://a.com:80/@b/c", "http://localhost:4873 와 https://a.com:80"),
+            ("import:\"@/components/Button\" 와 {\"paths\":{\"@/*\":[]}}", "import:\"@/components/Button\" 와 {\"paths\":{\"@/*\":[]}}"),
+            ("jdbc:postgresql://alice:maple@h:5432/db 로", "jdbc:postgresql:// 로"),
+            ("npm i @types/node 다음 git@github:hong/app 확인", "npm i @types/node 다음 git@github:hong/app 확인"),
+        ] {
+            assert_eq!(scrub(x), y);
+        }
         // After a flag whatever comes is its value; PowerShell writes one dash.
         for x in ["mysql --password 단풍 로 접속", "--password 단풍나무", "--password=단풍", "--db-password 단풍 --user bob", "\"--password\" 단풍", "Connect -Password maple", "x -Password 단풍", "x (-Token maple)", "x -DbPassword maple", "--secret-key 단풍", "x -Password 'It''s 단풍'", "x -Password \"a\"\"b 단풍\"", r#"x --password "a\" 단풍" 로"#, r"password='a\' 단풍'", "\"--password\" is maple --user bob"] {
             for s in [scrub(x), plain(x, 200)] {
